@@ -1,0 +1,106 @@
+{
+  "account": {
+    "sessdata": "",
+    "bili_jct": "",
+    "buvid3": "",
+    "buvid4": "",
+    "mid": 0,
+    "uname": ""
+  },
+  "scan": {
+    "page_size": 20,
+    "delay_base": 0.6,
+    "delay_jitter": 0.4,
+    "max_pages": 0,
+    "max_retries": 3,
+    "include_sub": true,
+    "sub_page_size": 20
+  },
+  "rules": {
+    "logic": "any",
+    "case_sensitive": false,
+    "items": [
+      {
+        "name": "联系方式",
+        "pattern": "微信|薇信|威信|vx号?|加\\s*V|QQ|企鹅号|扣扣|电报|tg群|telegram|WhatsApp",
+        "is_regex": true,
+        "enabled": true,
+        "note": "出现站外联系方式"
+      },
+      {
+        "name": "导流关键词",
+        "pattern": "看我主页|点我头像|主页有|简介有|私聊我|私信我|扣我|找我领|进群",
+        "is_regex": true,
+        "enabled": true,
+        "note": "引导私聊/加群"
+      },
+      {
+        "name": "刷量服务",
+        "pattern": "刷粉|刷赞|刷播放|涨粉|上热门|代刷|买粉|数据代做",
+        "is_regex": true,
+        "enabled": true,
+        "note": "刷量类广告"
+      },
+      {
+        "name": "拉群/资源",
+        "pattern": "资源群|福利群|资源分享|免费领|扫码进群|群号",
+        "is_regex": true,
+        "enabled": true,
+        "note": "资源/福利引流"
+      },
+      {
+        "name": "短链接",
+        "pattern": "https?://[^\\s]{0,80}|t\\.cn/|dwz\\.|url\\.cn/",
+        "is_regex": true,
+        "enabled": false,
+        "note": "含短链，默认关闭（评论区正常分享也可能命中）"
+      },
+      {
+        "name": "赌博诈骗",
+        "pattern": "棋牌|网赌|博彩|刷单|日结|高薪兼职|返利|包赔",
+        "is_regex": true,
+        "enabled": true,
+        "note": "赌博/诈骗话术"
+      },
+      {
+        "name": "辱骂攻击",
+        "pattern": "傻[逼比屌]|脑残|弱智|废物|狗东西|你妈|草泥马|去死|滚出去",
+        "is_regex": true,
+        "enabled": false,
+        "note": "辱骂类，默认关闭（易误伤玩梗）"
+      },
+      {
+        "name": "引战",
+        "pattern": "引战|孝子|水军|带节奏|典中典|急了急了",
+        "is_regex": true,
+        "enabled": false,
+        "note": "引战类，默认关闭"
+      }
+    ]
+  },
+  "whitelist": {
+    "uids": [],
+    "names": [],
+    "rpids": [],
+    "case_sensitive": false
+  },
+  "delete": {
+    "rate_per_minute": 10,
+    "daily_limit": 100,
+    "dry_run": true,
+    "skip_top": true,
+    "auto_report_not_owned": false
+  },
+  "llm": {
+    "enabled": false,
+    "base_url": "https://api.deepseek.com",
+    "model": "deepseek-chat",
+    "api_key": "",
+    "only_when_rule_miss": true,
+    "batch_size": 30
+  },
+  "ui": {
+    "window": "1100x760",
+    "auto_load_videos": true
+  }
+}

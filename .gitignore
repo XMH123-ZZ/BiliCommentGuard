@@ -1,0 +1,46 @@
+# ---- 运行时数据（绝对不要提交：Cookie、审计记录、真实评论都在这里）----
+data/
+*.db
+*.db-wal
+*.db-shm
+audit_*.csv
+checkpoint.json
+config.json
+config.json.bak*
+config.*.bak*
+keywords.txt
+
+# ---- 打包产物 ----
+dist/
+build/
+*.spec.bak
+*.exe
+*.zip
+
+# ---- 编辑器的临时备份（含旧代码，绝不提交）----
+*.bak
+*.bak_*
+*.orig
+*.rej
+*~
+
+# ---- 开发期实拍截图（含真实账号名 / 真实评论 / 本地路径）----
+shots/
+/data_page_zh.png
+/data_reports.png
+/live_window.png
+
+# ---- 根目录一次性脚本（要长期留的工具脚本放 tools/）----
+/_*.py
+
+# ---- 环境与缓存 ----
+__pycache__/
+*.pyc
+*.pyo
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+*.log
+.DS_Store
+Thumbs.db

@@ -1,0 +1,11 @@
+requests>=2.28.0
+
+# 可选：装了才会在稿件列表里画封面缩略图（带时长角标）。
+# 不装也能用，列表退回纯文字 + ☑/☐。
+Pillow>=9.0
+
+# 可选：更完整的 HTTP 客户端，兼容性更好。
+# 装不上也没关系，程序会自动退回 requests。
+#   Windows 上如果 pip 装不了，去 https://github.com/lexiforest/curl_cffi/releases
+#   下对应 cp312 的 wheel 本地安装即可。
+# curl_cffi>=0.7.0

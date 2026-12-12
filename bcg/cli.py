@@ -1,0 +1,222 @@
+"""命令行入口：不配模型 Key，也能让「对话式 Agent」把复核跑完。
+
+为什么要有这个：
+用户的要求是「我用豆包对话执行，然后实行，不只 AI Key」。意思是这条
+链路不能绑死在某一家模型 API 上 —— 任何能读文件、能跑命令的 Agent
+都应该能接管：取池子 → 判定 → 写回 → 看结论。人只负责说一句「跑」。
+
+三条约定：
+1. 所有输出写 data/cli/last.json。打包成 GUI 程序后没有控制台，
+   sys.stdout 是 None，读文件才是稳的；有控制台时同时打印一份。
+2. 退出码：0 成功 / 2 出错 / 3 没有可处理的行。
+3. 子命令都幂等。取数靠 db.review_pool()，写回靠 review.apply()，
+   重复跑不会把判定翻来翻去。
+"""
+
+from __future__ import annotations
+
+import json
+import shutil
+import sys
+from pathlib import Path
+from typing import Any
+
+from . import review as rev
+from .db import DB
+from .store import app_dir
+
+
+def _out(obj: dict[str, Any], code: int = 0) -> int:
+    """结果落到 data/cli/last.json；有控制台再打一行。"""
+    p = app_dir() / "cli"
+    try:
+        p.mkdir(parents=True, exist_ok=True)
+        (p / "last.json").write_text(
+            json.dumps(obj, ensure_ascii=False, indent=2), encoding="utf-8")
+    except OSError:
+        pass
+    try:
+        if sys.stdout is not None:
+            sys.stdout.write(json.dumps(obj, ensure_ascii=False) + "\n")
+            sys.stdout.flush()
+    except Exception:
+        pass
+    return code
+
+
+# ---------------- 子命令 ----------------
+
+def cmd_stats() -> int:
+    """四格是「来源分布」，pool 才是「现在真能送多少」。
+
+    两者别混：一条规则命中的行被 AI 放行之后，规则命中仍计 1，
+    但它已经不在池子里了 —— pool 才算待办。
+    """
+    db = DB()
+    c = db.counts()
+    st = db.review_stats()
+    pool = db.review_pool(scope="rest")
+    rule_n = sum(1 for r in pool if str(r.get("hits") or ""))
+    # 旧键 soft/suspect 是 1.19 之前的口径，留着免得老脚本断，
+    # 新键 rest/all 才是现在这两个挡。
+    return _out({"ok": True, "db": str(db.path), "stats": st,
+                 "pool": {"total": len(pool), "rule_hit": rule_n,
+                          "no_hit": len(pool) - rule_n,
+                          "soft": rule_n, "suspect": len(pool) - rule_n,
+                          "all": st.get("no_hit", 0)},
+                 "counts": c, "batch": _last_batch(db)})
+
+
+def _last_batch(db: DB) -> dict[str, Any]:
+    r = db.conn.execute(
+        "SELECT batch, state, rows_sent, rows_applied FROM ai_batches"
+        " ORDER BY created_at DESC LIMIT 1").fetchone()
+    return dict(r) if r else {}
+
+
+def cmd_export(scope: str = "rest") -> int:
+    db = DB()
+    try:
+        r = rev.export(db, scope=scope)
+    except Exception as exc:
+        return _out({"ok": False, "error": f"{type(exc).__name__}: {exc}"}, 2)
+    if not r.get("rows"):
+        return _out({"ok": False, "reason": "没有可送审的行", **r}, 3)
+    return _out({"ok": True, **r,
+                 "stats": db.review_stats()})
+
+
+def cmd_pool_dump(per_file: int = 200) -> int:
+    """把送审池切成小文件，一批一批读 —— 十万条也不会一次挤爆上下文。"""
+    db = DB()
+    rows = db.review_pool(scope="rest")
+    if not rows:
+        return _out({"ok": False, "reason": "池子是空的"}, 3)
+
+    d = app_dir() / "review" / "pool"
+    if d.exists():
+        shutil.rmtree(d, ignore_errors=True)
+    d.mkdir(parents=True, exist_ok=True)
+
+    per_file = max(20, int(per_file or 200))
+    files: list[str] = []
+    for i in range(0, len(rows), per_file):
+        chunk = rows[i:i + per_file]
+        p = d / f"part_{i // per_file + 1:03d}.jsonl"
+        with open(p, "w", encoding="utf-8", newline="\n") as f:
+            for r in chunk:
+                f.write(json.dumps({
+                    "key": r.get("key", ""),
+                    "uname": r.get("uname", ""),
+                    "content": r.get("content", ""),
+                    "hits": [h for h in str(r.get("hits") or "").split("|") if h.strip()],
+                    "why": str(r.get("suspect_reason") or ""),
+                }, ensure_ascii=False) + "\n")
+        files.append(p.name)
+
+    return _out({"ok": True, "rows": len(rows), "per_file": per_file,
+                 "dir": str(d), "files": files})
+
+
+def cmd_apply(path: str = "") -> int:
+    """把改好的 JSONL 写回库。不给路径就用 review 目录里最新的 *_out.jsonl。"""
+    db = DB()
+    if path:
+        p = Path(path)
+        if not p.exists():
+            return _out({"ok": False, "error": f"文件不存在：{p}"}, 2)
+        last = _last_batch(db)
+        batch = str(last.get("batch") or "")
+        d = rev.review_dir()
+        d.mkdir(parents=True, exist_ok=True)
+        dst = d / (f"in_{batch}_out.jsonl" if batch else "in_cli_out.jsonl")
+        try:
+            shutil.copyfile(p, dst)
+        except OSError as exc:
+            return _out({"ok": False, "error": f"复制失败：{exc}"}, 2)
+        col = rev.collect(db, batch=batch) if batch else rev.collect(db)
+    else:
+        col = rev.collect(db)
+
+    if not col.get("rows"):
+        return _out({"ok": False, "reason": "没解析到有效行", **{
+            k: col.get(k) for k in ("batch", "path", "rows", "dropped")}}, 3)
+
+    try:
+        st = rev.apply(db, col)
+    except Exception as exc:
+        return _out({"ok": False, "error": f"{type(exc).__name__}: {exc}"}, 2)
+
+    return _out({"ok": True, "batch": col.get("batch"), "rows": col.get("rows"),
+                 "changed": col.get("changed"), "to_bad": col.get("to_bad"),
+                 "to_ok": col.get("to_ok"), "dropped": col.get("dropped"),
+                 "applied": st.get("applied"), "locked": st.get("locked"),
+                 "missing": st.get("missing"), "stats": db.review_stats()})
+
+
+def cmd_undo() -> int:
+    db = DB()
+    r = db.conn.execute(
+        "SELECT batch FROM ai_batches WHERE state='applied'"
+        " ORDER BY created_at DESC LIMIT 1").fetchone()
+    if not r:
+        return _out({"ok": False, "reason": "没有可撤销的批次"}, 3)
+    n = db.undo_batch(str(r["batch"]))
+    return _out({"ok": True, "batch": r["batch"], "undone": n,
+                 "stats": db.review_stats()})
+
+
+def cmd_query(sql: str) -> int:
+    """只读查询。给对话式 Agent 看结论用，不许改库。"""
+    q = (sql or "").strip()
+    low = q.lower()
+    if not low.startswith(("select", "with", "pragma", "explain")):
+        return _out({"ok": False, "error": "只允许 SELECT / WITH / PRAGMA"}, 2)
+    db = DB()
+    try:
+        cur = db.conn.execute(q)
+        rows = [dict(r) for r in cur.fetchmany(2000)]
+    except Exception as exc:
+        return _out({"ok": False, "error": f"{type(exc).__name__}: {exc}"}, 2)
+    return _out({"ok": True, "rows": rows, "n": len(rows)})
+
+
+# ---------------- 入口 ----------------
+
+_HELP = {
+    "--review-stats": "四格统计 + 总数 + 最近批次",
+    "--review-export": "导出待复核 JSONL（规则没命中的）",
+    "--review-export-soft": "全部导出（含规则命中的，AI 推不翻）",
+    "--pool-dump [每文件条数]": "把送审池切成小文件，默认 200 条一个",
+    "--review-apply [路径]": "把改好的 JSONL 写回 SQLite",
+    "--review-undo": "撤销最近一批已采纳的 AI 判定",
+    "--query \"SELECT ...\"": "只读 SQL，输出 JSON",
+}
+
+
+def main(argv: list[str]) -> int:
+    args = [a for a in argv[1:] if a.strip()]
+    if not args or args[0] in ("-h", "--help"):
+        return _out({"ok": True, "usage": _HELP})
+
+    cmd = args[0]
+    rest = args[1:]
+    try:
+        if cmd == "--review-stats":
+            return cmd_stats()
+        if cmd == "--review-export":
+            return cmd_export("rest")
+        if cmd == "--review-export-soft":
+            return cmd_export("all")
+        if cmd == "--pool-dump":
+            return cmd_pool_dump(int(rest[0]) if rest and rest[0].isdigit() else 200)
+        if cmd == "--review-apply":
+            return cmd_apply(rest[0] if rest else "")
+        if cmd == "--review-undo":
+            return cmd_undo()
+        if cmd == "--query":
+            return cmd_query(" ".join(rest))
+    except Exception as exc:                       # noqa: BLE001
+        return _out({"ok": False, "error": f"{type(exc).__name__}: {exc}"}, 2)
+
+    return _out({"ok": False, "error": f"未知子命令：{cmd}", "usage": _HELP}, 2)
