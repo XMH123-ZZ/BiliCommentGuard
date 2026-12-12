@@ -1,8 +1,8 @@
-<p align="center"><img src="bcg/assets/app.png" alt="评论区管家" width="96"></p>
+<p align="center"><img src="bcg/assets/app.png" alt="B 站评论区管家" width="96"></p>
 
-<h1 align="center">评论区管家</h1>
+<h1 align="center">B 站评论区管家</h1>
 
-<p align="center"><sub>Comment Guard · UP 主自用的本地评论区治理工具</sub></p>
+<p align="center"><sub>Comment Guard · B 站 UP 主自用的本地评论区治理工具</sub></p>
 
 <p align="center">
   <img src="https://img.shields.io/badge/version-1.25.7-blue?style=flat-square" alt="Version">
@@ -18,6 +18,10 @@
   <a href="DISCLAIMER.md">条款</a> ·
   <a href="https://github.com/XMH123-ZZ">作者</a>
 </p>
+
+**B 站评论区管家**：扫自己稿件下的评论与弹幕，规则判定、AI 复核、演练确认后再删除。支持多账号轮扫、增量断点、SQLite 留档，所有数据只存本机。Windows 桌面端。
+
+关键词：B 站评论区管理 · 批量删除评论 · 弹幕治理 · 评论审核 · 广告评论识别 · AI 复核 · 多账号轮扫 · 增量断点 · SQLite 本地留档 · Windows 桌面端 · Python 源码
 
 > 把自己稿件下的评论和弹幕扫进本地库 → 规则判定 → AI 复核 → 勾选删除或导出。
 > 只对你有管理权的评论区生效，删除默认演练，所有数据留在本机。
