@@ -5,7 +5,7 @@
 <p align="center"><sub>Comment Guard · B 站 UP 主自用的本地评论区治理工具</sub></p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-1.25.7-blue?style=flat-square" alt="Version">
+  <img src="https://img.shields.io/badge/version-1.25.8-blue?style=flat-square" alt="Version">
   <img src="https://img.shields.io/badge/license-MIT-green?style=flat-square" alt="License">
   <img src="https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-lightgrey?style=flat-square" alt="Platform">
   <img src="https://img.shields.io/badge/telemetry-none-brightgreen?style=flat-square" alt="Telemetry">
