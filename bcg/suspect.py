@@ -12,11 +12,15 @@ from __future__ import annotations
 
 import re
 
+# 平台自家图床：评论配图、GIF、平台表情都长这样（http://i0.hdslb.com/bfs/...），
+# 它们不是「站外链接」，判外链之前先把这类地址抠掉，否则发图评论全被标成外链。
+_PLATFORM_URL = re.compile(
+    r"(?:https?:)?//(?:[\w-]+\.)*(?:hdslb|biliimg|bilivideo|bilibili)\.(?:com|cn)"
+    r"(?:/[^\s]*)?",
+    re.I)
+
 # 正文判据：外链 / 拉人 / 换私域
 _RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
-    ("外链", re.compile(
-        r"https?://|www\.|\b[\w-]{2,}\.(com|cn|net|top|xyz|vip|cc|me|io|shop)\b",
-        re.I)),
     ("联系方式", re.compile(
         r"加\s*[vV微]|微信|薇信|威信|[vV]\s*信|vx|wx|扣扣|企鹅|私聊|私信", re.I)),
     ("手机号", re.compile(r"(?<!\d)1[3-9]\d{9}(?!\d)")),
@@ -25,6 +29,12 @@ _RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("站外引流", re.compile(
         r"看(我)?(的)?(主页|简介|置顶)|主页(有|看)|简介(里|有)|(主页|简介)(里)?有")),
 )
+
+# 外链判据单独拿：先剥平台图床，再判有没有真外链
+_EXTERNAL_LINK = re.compile(
+    r"https?://|www\.|\b[\w-]{2,}\.(com|cn|net|top|xyz|vip|cc|me|io|shop)\b",
+    re.I)
+
 
 # 用户名判据：广告号 / 黑产号的命名习惯
 _NAME_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
@@ -39,6 +49,8 @@ def scan(content: str, uname: str = "") -> str:
     c = content or ""
     u = (uname or "").strip()
     out: list[str] = []
+    if _EXTERNAL_LINK.search(_PLATFORM_URL.sub(" ", c)):
+        out.append("外链")
     for tag, pat in _RULES:
         if pat.search(c):
             out.append(tag)

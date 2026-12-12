@@ -476,6 +476,10 @@ ABUSE_PATTERN = (
 )
 LEGACY_ABUSE_PATTERN = r"傻[逼比屌]|脑残|弱智|废物|狗东西|你妈|草泥马|去死|滚出去"
 
+# 平台自家图床：评论配图、GIF、平台表情的地址都长这样（http://i0.hdslb.com/bfs/...）。
+# 它们不是站外链接，规则层和可疑层都要放过，否则发图评论会被判违规或被标「外链」。
+PLATFORM_MEDIA_DENY = r"hdslb\.com|biliimg\.com|bilivideo\.com|bilibili\.com"
+
 # 规则名 → 旧版正则。配置里存的还是旧版时，同步脚本据此安全升级。
 LEGACY_PATTERNS = {
     "联系方式": LEGACY_CONTACT_PATTERN,
@@ -600,7 +604,8 @@ def default_rules() -> list[Rule]:
              True, True,
              "整条只有标点或符号（？ 。 ！ … 之类，最多 5 个），不含文字数字"),
         Rule("短链接", r"https?://[^\s]{0,80}|t\.cn/|dwz\.|url\.cn/",
-             True, True, "含短链"),
+             True, True, "含短链；B 站自家图床（评论配图 / GIF / 平台表情）不算外链",
+             deny=PLATFORM_MEDIA_DENY),
         Rule("赌博诈骗",
              r"棋牌|网赌|博彩|刷单|返利|包赔|高薪兼职|兼职日结|日结兼职|日结日清"
              r"|日结\s*[（(]?\s*\d{3,}",
