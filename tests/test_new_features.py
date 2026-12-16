@@ -13,7 +13,8 @@ from bcg import i18n, translate
 from bcg._i18n_en import EN
 from bcg.commentlist import resolve_columns
 from bcg.gui import (CSV_AGENT_HEAD, CSV_RANK_HEAD, CSV_ROWS_HEAD,
-                     export_row_values, rank_sort_key)
+                     EXPORT_SORT_FIELDS, export_row_values, rank_sort_key,
+                     sorted_export_rows)
 from bcg.worker import Row
 
 DATA_COLS = ("acc", "bvid", "ctime", "uname", "content")
@@ -106,6 +107,63 @@ class ExportRowValuesTest(unittest.TestCase):
         row = self._row(kind="danmaku", dmid=7, cid=5)
         self.assertEqual(self._cell(row, "弹幕数"), 64)
         self.assertEqual(self._cell(row, "评论数"), 12)
+
+
+class ExportSortTest(unittest.TestCase):
+    """导出 CSV 支持按任意列排序：数字按数值、判定按正常<不正常、空字段保持原顺序。"""
+
+    def _rows(self):
+        return [
+            Row(bvid="BV1", oid=1, rpid=30, uid=20, uname="乙", content="b",
+                ctime=100, video_reply=5, video_pub=500, video_title="乙稿",
+                hits=["b"], matched=False, account="b"),
+            Row(bvid="BV2", oid=2, rpid=10, uid=30, uname="甲", content="a",
+                ctime=300, video_reply=1, video_pub=100, video_title="甲稿",
+                hits=["a"], matched=True, account="a"),
+            Row(bvid="BV3", oid=3, rpid=20, uid=10, uname="丙", content="c",
+                ctime=200, video_reply=9, video_pub=300, video_title="丙稿",
+                hits=["c"], matched=False, account="c"),
+        ]
+
+    def test_empty_field_keeps_order(self):
+        rows = self._rows()
+        self.assertEqual([r.rpid for r in sorted_export_rows(rows, "")],
+                         [30, 10, 20])
+
+    def test_export_sort_fields_cover_all_csv_headers(self):
+        labels = [label for _key, label in EXPORT_SORT_FIELDS]
+        self.assertEqual(len(labels), len(CSV_ROWS_HEAD))
+        self.assertEqual(set(labels), set(CSV_ROWS_HEAD))
+
+    def test_numeric_columns_sort_by_value_not_text(self):
+        rows = self._rows()
+        self.assertEqual([r.rpid for r in sorted_export_rows(rows, "rpid")],
+                         [10, 20, 30])
+        self.assertEqual([r.rpid for r in sorted_export_rows(rows, "rpid", True)],
+                         [30, 20, 10])
+        self.assertEqual([r.rpid for r in sorted_export_rows(rows, "ctime", True)],
+                         [10, 20, 30])
+        self.assertEqual([r.rpid for r in sorted_export_rows(rows, "reply", True)],
+                         [20, 30, 10])
+        self.assertEqual([r.rpid for r in sorted_export_rows(rows, "pub")],
+                         [10, 20, 30])
+
+    def test_verdict_sort_puts_abnormal_first_desc(self):
+        self.assertEqual([r.rpid for r in sorted_export_rows(self._rows(), "verdict", True)],
+                         [10, 30, 20])
+
+    def test_danmaku_rpid_uses_dmid(self):
+        a = Row(bvid="BV1", oid=1, rpid=0, dmid=5, uid=1, uname="a", content="x",
+                kind="danmaku")
+        b = Row(bvid="BV1", oid=1, rpid=0, dmid=99, uid=2, uname="b", content="y",
+                kind="danmaku")
+        self.assertEqual([r.uname for r in sorted_export_rows([b, a], "rpid")],
+                         ["a", "b"])
+
+    def test_every_sort_field_is_callable(self):
+        for key, _label in EXPORT_SORT_FIELDS:
+            out = sorted_export_rows(self._rows(), key, True)
+            self.assertEqual(len(out), 3, key)
 
 
 class RankHeadTest(unittest.TestCase):

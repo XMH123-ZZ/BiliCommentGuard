@@ -21,6 +21,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
+from . import dataguide
 from . import review as rev
 from .db import DB
 from .store import app_dir
@@ -67,17 +68,21 @@ def cmd_stats() -> int:
                  "counts": c, "batch": _last_batch(db)})
 
 
-def _last_batch(db: DB) -> dict[str, Any]:
-    r = db.conn.execute(
-        "SELECT batch, state, rows_sent, rows_applied FROM ai_batches"
-        " ORDER BY created_at DESC LIMIT 1").fetchone()
+def _last_batch(db: DB, origin: str = "") -> dict[str, Any]:
+    sql = ("SELECT batch, state, rows_sent, rows_applied, origin FROM ai_batches")
+    params: tuple[Any, ...] = ()
+    if origin:
+        sql += " WHERE origin=?"
+        params = (origin,)
+    sql += " ORDER BY created_at DESC LIMIT 1"
+    r = db.conn.execute(sql, params).fetchone()
     return dict(r) if r else {}
 
 
 def cmd_export(scope: str = "rest") -> int:
     db = DB()
     try:
-        r = rev.export(db, scope=scope)
+        r = rev.export(db, scope=scope, origin=rev.ORIGIN_MANUAL)
     except Exception as exc:
         return _out({"ok": False, "error": f"{type(exc).__name__}: {exc}"}, 2)
     if not r.get("rows"):
@@ -119,24 +124,24 @@ def cmd_pool_dump(per_file: int = 200) -> int:
 
 
 def cmd_apply(path: str = "") -> int:
-    """把改好的 JSONL 写回库。不给路径就用 review 目录里最新的 *_out.jsonl。"""
+    """把改好的 JSONL 写回库。手动分片走 review/manual/，不给路径就用里面最新的 *_out.jsonl。"""
     db = DB()
     if path:
         p = Path(path)
         if not p.exists():
             return _out({"ok": False, "error": f"文件不存在：{p}"}, 2)
-        last = _last_batch(db)
+        last = _last_batch(db, rev.ORIGIN_MANUAL)
         batch = str(last.get("batch") or "")
-        d = rev.review_dir()
-        d.mkdir(parents=True, exist_ok=True)
+        d = rev.origin_dir(origin=rev.ORIGIN_MANUAL)
         dst = d / (f"in_{batch}_out.jsonl" if batch else "in_cli_out.jsonl")
         try:
             shutil.copyfile(p, dst)
         except OSError as exc:
             return _out({"ok": False, "error": f"复制失败：{exc}"}, 2)
-        col = rev.collect(db, batch=batch) if batch else rev.collect(db)
+        col = (rev.collect(db, batch=batch, origin=rev.ORIGIN_MANUAL)
+               if batch else rev.collect(db, origin=rev.ORIGIN_MANUAL))
     else:
-        col = rev.collect(db)
+        col = rev.collect(db, origin=rev.ORIGIN_MANUAL)
 
     if not col.get("rows"):
         return _out({"ok": False, "reason": "没解析到有效行", **{
@@ -185,14 +190,18 @@ def cmd_query(sql: str) -> int:
 
 _HELP = {
     "--review-stats": "四格统计 + 总数 + 最近批次",
-    "--review-export": "导出待复核 JSONL（规则没命中的）",
-    "--review-export-soft": "全部导出（含规则命中的，AI 推不翻）",
+    "--review-export": "手动分片：全量导出待复核（规则没命中的）到 review/manual/",
+    "--review-export-soft": "手动分片：全量导出（含规则命中的，AI 推不翻）到 review/manual/",
     "--pool-dump [每文件条数]": "把送审池切成小文件，默认 200 条一个",
     "--review-apply [路径]": "把改好的 JSONL 写回 SQLite",
     "--review-undo": "撤销最近一批已采纳的 AI 判定",
     "--query \"SELECT ...\"": "只读 SQL，输出 JSON",
     "home [--set 目录 | --clear]": "看/换数据目录（换盘、换设备、挪过 exe 时用）",
-    "daily": "自动扫一遍（评论 + 弹幕）写库并出当天日报，给计划任务用",
+    "daily": "只扫一遍（评论 + 弹幕）写库并出当天日报（旧行为，兼容保留）",
+    "auto / --auto": "完整自动化：回采 → 自动删除 → 扫描/日报 → 分片或内置 AI",
+    "auto-collect / --auto-collect": "回采 AI 回稿、采纳入库并按设置自动删除",
+    "auto-status / --auto-status": "查看自动化上次结果、待处理批次与待处理数量",
+    "auto-prompt / --auto-prompt": "输出豆包本地定时任务提示词与回采命令",
     "report [--date YYYY-MM-DD] [--period day|week|month] [--save]":
         "看某段统计：稿件数、新评论、新弹幕、人数（默认今天）",
 }
@@ -236,6 +245,87 @@ def cmd_daily() -> int:
     return _out(payload, code)
 
 
+def _slim_report(payload: dict[str, Any]) -> None:
+    if payload.get("report"):
+        payload["report"] = {k: v for k, v in payload["report"].items()
+                             if k != "videos_hit"}
+
+
+def cmd_auto() -> int:
+    """完整自动化周期：回采 → 删除 → 扫描/日报 → 分片/内置 AI → 删除。"""
+    from . import automation
+    from .store import Config
+
+    res = automation.run_auto(Config(), DB(), emit=lambda _e: None)
+    code = 0 if (res.get("ok") or res.get("skipped")) else 2
+    payload = dict(res)
+    _slim_report(payload)
+    return _out(payload, code)
+
+
+def cmd_auto_collect() -> int:
+    """豆包定时任务写完 _out.jsonl 后：回采采纳并按设置自动删除。"""
+    from . import automation
+    from .store import Config
+
+    res = automation.run_collect(Config(), DB(), emit=lambda _e: None,
+                                 next_export=True)
+    code = 0 if (res.get("ok") or res.get("skipped")) else 2
+    return _out(dict(res), code)
+
+
+def cmd_auto_status() -> int:
+    """查看自动化当前状态：上次结果、待处理批次、待复核与待删数量。"""
+    from . import automation
+    from .store import Config
+
+    db = DB()
+    cfg = Config()
+    counts = db.counts()
+    batches = automation._pending_batches(db)
+    cur = automation.active_batch(db)
+    pool = db.review_pool(scope="rest")
+    return _out({
+        "ok": True, "db": str(db.path),
+        "settings": automation.auto_settings(cfg),
+        "dry_run": bool(cfg.get("delete.dry_run", True)),
+        "last": automation.last_run(db),
+        "active_batch": cur,
+        "pending_batches": batches,
+        "pending_pool": len(pool),
+        "auto_order": "oldest_first",
+        "pending_delete": counts.get("pending_delete", 0),
+        "counts": counts,
+        "review_dir": str(rev.review_dir()),
+        "auto_review_dir": str(rev.origin_dir(origin=rev.ORIGIN_AUTO)),
+        "manual_review_dir": str(rev.origin_dir(origin=rev.ORIGIN_MANUAL)),
+        "collect_command": automation.collect_command(),
+        "progress": automation.pipeline_status(db, cfg),
+    })
+
+
+def cmd_auto_prompt() -> int:
+    """输出可直接粘贴到 AI 复核工具的提示词与回采命令。"""
+    from . import automation
+    from .store import Config
+
+    cfg = Config()
+    return _out({
+        "ok": True, "title": automation.DOUBAO_TITLE,
+        "tool": automation.ai_tool_name(cfg),
+        "tool_key": automation.ai_tool_key(cfg),
+        "status_file": automation.ai_status_file(cfg),
+        "prompt_mode": automation.prompt_mode(cfg),
+        "prompt": automation.doubao_prompt(cfg=cfg),
+        "prompts": {
+            "full": automation.doubao_prompt(cfg=cfg, mode="full"),
+            "compact": automation.doubao_prompt(cfg=cfg, mode="compact"),
+        },
+        "collect_command": automation.collect_command(),
+        "settings": automation.auto_settings(cfg),
+    })
+
+
 def cmd_report(day_text: str = "", save: bool = False,
                period: str = "day") -> int:
     """看某天/某周/某月的统计（今天默认），输出 JSON。"""
@@ -263,6 +353,10 @@ def cmd_report(day_text: str = "", save: bool = False,
 
 def main(argv: list[str]) -> int:
     args = [a for a in argv[1:] if a.strip()]
+    try:
+        dataguide.ensure_guide()
+    except Exception:
+        pass
     if not args or args[0] in ("-h", "--help"):
         return _out({"ok": True, "usage": _HELP})
 
@@ -298,6 +392,14 @@ def main(argv: list[str]) -> int:
             return cmd_home(set_to, clear)
         if cmd in ("daily", "--daily"):
             return cmd_daily()
+        if cmd in ("auto", "--auto"):
+            return cmd_auto()
+        if cmd in ("auto-collect", "--auto-collect"):
+            return cmd_auto_collect()
+        if cmd in ("auto-status", "--auto-status"):
+            return cmd_auto_status()
+        if cmd in ("auto-prompt", "--auto-prompt"):
+            return cmd_auto_prompt()
         if cmd in ("report", "--report"):
             day_text, save, period = "", False, "day"
             i = 0

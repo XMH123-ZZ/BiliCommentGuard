@@ -8,9 +8,12 @@
 2. 程序目录下的 ``bcg.home`` 指针：一行文本，换盘符 / 换设备只改这一行
 3. 程序目录里已经有 ``data/bcg.db``：便携模式，整个文件夹拷走就能用
 4. 这台机器上次用过的目录：exe 被挪走时靠它找回老库，不静默新建空库
-5. ``%LOCALAPPDATA%\\BiliCommentGuard``：默认位置，不受程序目录影响
+5. 安装目录（默认）：程序目录下的 ``data/``，打包后就是 exe 旁边的 data 文件夹
 
-第 4 条是「搬了 exe 数据也不能丢」的关键：程序目录变了，但机器级的上次位置
+硬性规定：所有数据只允许放非 C 盘。默认目录若落到 C 盘会自动改到有空间
+的非 C 盘；手动指定 C 盘的数据目录/数据库/缓存会被直接拒绝。
+
+第 4 条是「搬了 exe 数据也不能丢」的关键：程序目录变了，但上次位置记录
 还记着老库，启动时能发现「新位置没有库、旧位置有」，交给 homepick 去问用户。
 """
 
@@ -32,7 +35,8 @@ DB_NAME = "bcg.db"
 POINTER_NAME = "bcg.home"             # 程序目录里的指针文件
 LAST_HOME_NAME = "last_home.txt"      # 机器级「上次用的目录」
 APP_ROOT_ENV = "BCG_APP_ROOT"         # 覆盖「程序目录」，便携部署和测试用
-NO_LAST_ENV = "BCG_NO_LAST_HOME"      # 置 1 就不写机器级记录（测试用）
+NO_LAST_ENV = "BCG_NO_LAST_HOME"      # 置 1 就不写上次位置记录（测试用）
+ALLOW_C_ENV = "BCG_ALLOW_C_DRIVE"     # 仅单元测试用：C 盘临时目录豁免，正常绝不设置
 CONFIG_NAME = "config.json"
 
 _LOCK = threading.Lock()
@@ -43,7 +47,8 @@ _resolved_key: tuple[str, str] | None = None
 def _cache_key() -> tuple[str, str]:
     """缓存键。环境变了必须重算 —— 测试、多实例、运行时切目录都靠这个。"""
     return (os.environ.get("BCG_HOME", ""),
-            os.environ.get(APP_ROOT_ENV, ""))
+            os.environ.get(APP_ROOT_ENV, ""),
+            os.environ.get(ALLOW_C_ENV, ""))
 
 
 def program_root() -> Path:
@@ -56,15 +61,60 @@ def program_root() -> Path:
     return Path(__file__).resolve().parent.parent
 
 
+def is_c_path(path: Path | str) -> bool:
+    """是否为 C 盘路径（Windows）。"""
+    if os.name != "nt":
+        return False
+    try:
+        p = Path(path).expanduser()
+        drive, _rest = os.path.splitdrive(os.path.abspath(str(p)))
+    except (OSError, ValueError):
+        return False
+    return drive.rstrip(":\\/").upper() == "C"
+
+
+def c_guard_enabled() -> bool:
+    return os.environ.get(ALLOW_C_ENV) != "1"
+
+
+def ensure_not_c(path: Path | str, what: str = "数据") -> Path:
+    """硬性规定：任何数据不许写到 C 盘。"""
+    p = Path(path).expanduser()
+    if c_guard_enabled() and is_c_path(p):
+        raise ValueError(f"{what}禁止放在 C 盘（硬性规定，所有数据只允许放非 C 盘）：{p}")
+    return p
+
+
 def default_root() -> Path:
-    """默认家目录：跟 Windows 账户走，exe 挪到哪都不影响。"""
-    if os.name == "nt":
-        base = os.environ.get("LOCALAPPDATA")
-        if base:
-            return Path(base) / "BiliCommentGuard"
-        return Path.home() / "AppData" / "Local" / "BiliCommentGuard"
-    base = os.environ.get("XDG_DATA_HOME")
-    return (Path(base) if base else Path.home() / ".local" / "share") / "BiliCommentGuard"
+    """默认家目录：安装目录本身（打包后是 exe 所在目录，源码运行是仓库根）。
+
+    默认数据放 ``<安装目录>/data``；如果程序装在 C 盘，则自动改到空间最大的
+    非 C 盘下的 ``BiliCommentGuard``，绝不让数据落到 C 盘。
+    """
+    root = program_root()
+    if not c_guard_enabled() or not is_c_path(root):
+        return root
+    import shutil
+    import string
+    best: Path | None = None
+    best_free = -1
+    for letter in string.ascii_uppercase:
+        if letter == "C":
+            continue
+        d = Path(f"{letter}:\\")
+        try:
+            if not d.exists():
+                continue
+            free = shutil.disk_usage(d).free
+        except OSError:
+            continue
+        if free > best_free:
+            best_free = free
+            best = d
+    if best is None:
+        raise OSError("C 盘禁止写入数据，但系统里没有可用的非 C 盘；"
+                      "请把程序放到非 C 盘，或设置 BCG_HOME 指向非 C 盘目录。")
+    return best / "BiliCommentGuard"
 
 
 def _split_home(base: Path | str) -> tuple[Path, Path]:
@@ -77,6 +127,7 @@ def _split_home(base: Path | str) -> tuple[Path, Path]:
     if not p.is_absolute():
         p = (program_root() / p)
     p = Path(os.path.abspath(str(p)))
+    ensure_not_c(p, "数据目录")
     if p.name.lower() == DATA_DIR_NAME:
         return p.parent, p
     return p, p / DATA_DIR_NAME
@@ -110,7 +161,7 @@ def read_pointer() -> Path | None:
 def write_pointer(home: Path | str) -> Path:
     """把家目录写进程序目录的 bcg.home（绝对路径，换机器后改这一行）。"""
     home_path, _data = _split_home(home)
-    p = pointer_path()
+    p = ensure_not_c(pointer_path(), "指针文件")
     try:
         home_path.mkdir(parents=True, exist_ok=True)   # 指过去之前先建好，别指向空气
         p.parent.mkdir(parents=True, exist_ok=True)
@@ -134,7 +185,12 @@ def clear_pointer() -> bool:
 
 
 def _last_home_path() -> Path:
-    return default_root().parent / LAST_HOME_NAME
+    # 上次位置记录也绝不写 C 盘：放程序目录的上一级（驱动根目录时放默认目录内）
+    base = default_root()
+    parent = base.parent
+    if parent == Path(parent.anchor):
+        return base / LAST_HOME_NAME
+    return parent / LAST_HOME_NAME
 
 
 def read_last_home() -> Path | None:
@@ -158,10 +214,10 @@ def remember_home(home: Path) -> None:
     if os.environ.get("BCG_HOME"):
         return
     try:
-        p = _last_home_path()
+        p = ensure_not_c(_last_home_path(), "上次位置记录")
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_text(str(home) + "\n", encoding="utf-8")
-    except OSError:
+    except (OSError, ValueError):
         pass        # 记不住就算了，不能因为它启动失败
 
 
@@ -192,7 +248,7 @@ def candidates() -> list[dict[str, Any]]:
     if (root / DATA_DIR_NAME / DB_NAME).exists():
         add("portable", root, "程序目录里的 data/bcg.db（便携模式）")
     add("last", read_last_home(), "这台机器上次用过的目录")
-    add("default", default_root(), "默认用户目录")
+    add("default", default_root(), "安装目录 / 非 C 盘默认位置")
     return out
 
 
@@ -234,16 +290,95 @@ def reset_home_cache() -> None:
 
 
 def app_dir() -> Path:
-    """数据目录。四层定位的结果，进程内缓存。"""
+    """数据目录。按定位规则解析的结果，进程内缓存。"""
     _home, data, _src = resolve_home()
     try:
         data.mkdir(parents=True, exist_ok=True)
     except OSError as exc:
         raise OSError(
             f"数据目录不可写：{data}\n"
-            f"换个位置（别放 C:\\Program Files），或在程序目录放一个 {POINTER_NAME} "
-            f"写上新路径。原始错误：{exc}") from exc
+            f"C 盘禁止写入任何数据；请把程序放在非 C 盘，或在程序目录放一个 "
+            f"{POINTER_NAME} 写上新路径。原始错误：{exc}") from exc
     return data
+
+
+# 数据库 / 缓存垃圾分开存放时，指针文件放在数据目录里（数据目录本身不变）
+DB_DIR_FILE = "db.path"
+CACHE_DIR_FILE = "cache.path"
+
+
+def _read_dir_pointer(name: str) -> Path | None:
+    p = app_dir() / name
+    if not p.exists():
+        return None
+    try:
+        raw = p.read_text(encoding="utf-8-sig", errors="ignore")
+    except OSError:
+        return None
+    for line in raw.splitlines():
+        line = line.strip().strip('"')
+        if line and not line.startswith("#"):
+            try:
+                cand = Path(line).expanduser().resolve()
+            except OSError:
+                cand = Path(line).expanduser()
+            try:
+                return ensure_not_c(cand, "数据库/缓存目录")
+            except ValueError:
+                return None
+    return None
+
+
+def _write_dir_pointer(name: str, folder: Path) -> None:
+    """写入位置指针；指回默认数据目录时删掉指针，保持默认布局。"""
+    default = app_dir().resolve()
+    try:
+        target = Path(folder).expanduser().resolve()
+    except OSError:
+        target = Path(folder).expanduser()
+    target = ensure_not_c(target, "数据库/缓存目录")
+    target.mkdir(parents=True, exist_ok=True)
+    p = app_dir() / name
+    if target == default:
+        try:
+            if p.exists():
+                p.unlink()
+        except OSError:
+            pass
+        return
+    p.write_text(str(target) + "\n", encoding="utf-8")
+
+
+def db_dir() -> Path:
+    """数据库所在目录：默认数据目录；在设置里移动过就用指针指向的新位置。"""
+    p = _read_dir_pointer(DB_DIR_FILE)
+    if p is None:
+        return app_dir()
+    try:
+        p.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        raise OSError(f"数据库位置不可用：{p}\n{exc}") from exc
+    return p
+
+
+def cache_dir() -> Path:
+    """缓存与垃圾（封面/表情/配图/审计 CSV）所在目录；不可用时退回数据目录。"""
+    p = _read_dir_pointer(CACHE_DIR_FILE)
+    if p is None:
+        return app_dir()
+    try:
+        p.mkdir(parents=True, exist_ok=True)
+        return p
+    except OSError:
+        return app_dir()
+
+
+def set_db_dir(folder: Path | str) -> None:
+    _write_dir_pointer(DB_DIR_FILE, Path(folder))
+
+
+def set_cache_dir(folder: Path | str) -> None:
+    _write_dir_pointer(CACHE_DIR_FILE, Path(folder))
 
 
 def migrate_data(src_home: Path | str, dst_home: Path | str) -> dict[str, Any]:
@@ -344,6 +479,17 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "daily_time": "03:00",   # 本地时间 HH:MM
         "daily_danmaku": True,   # 自动扫描时连弹幕一起拉
     },
+    # 自动化闭环：扫描/日报由 scan.daily_* 控制，这里控制扫描之后的处理
+    "auto": {
+        "export_enabled": True,   # 自动分片，导出 AI 复核批次
+        "collect_enabled": True,  # 自动回采 AI 回稿并采纳入库
+        "delete_enabled": True,   # 自动删除判定不正常的待删行（仍遵守 delete.dry_run）
+        "ai_direct": False,       # True=内置 AI 接口直接判定；False=分片等外部 AI 工具
+        "ai_tool": "doubao",      # doubao/chatgpt/claude/kimi/qwen/custom
+        "ai_tool_name": "",       # 选 custom 时显示的工具名
+        "prompt_mode": "full",    # full=全能版；compact=省 token 版
+        "batch_size": 200,        # 每个复核分片最多多少条
+    },
     "maintenance": {
         "auto_clean": True,        # 启动时 + 每小时清一次垃圾
         "cache_keep_days": 7,      # 封面/表情/配图缓存留几天
@@ -427,6 +573,24 @@ class Config:
             from .rules import default_rules
             self.data["rules"]["items"] = [r.to_dict() for r in default_rules()]
 
+        # 内置规则的正则后来扩过词（如「导流关键词」补了 加主页/➕主页）：
+        # 配置里存的如果正是旧版原文（说明用户没自己改过），静默升级并落盘。
+        try:
+            from .rules import upgrade_pattern
+            changed = False
+            for item in self.data["rules"].get("items") or []:
+                if not isinstance(item, dict):
+                    continue
+                old_pat = str(item.get("pattern", ""))
+                new_pat = upgrade_pattern(str(item.get("name", "")), old_pat)
+                if new_pat and new_pat != old_pat:
+                    item["pattern"] = new_pat
+                    changed = True
+            if changed:
+                self.save()
+        except Exception:
+            pass
+
         # 老配置（单账号 account.*）补成 accounts 列表，凭证不丢
         try:
             from .accounts import migrate_from_single
@@ -468,7 +632,7 @@ class AuditLog:
     ]
 
     def __init__(self, path: Path | None = None) -> None:
-        self.path = path or (app_dir() / f"audit_{datetime.now():%Y%m}.csv")
+        self.path = path or (cache_dir() / f"audit_{datetime.now():%Y%m}.csv")
         self._lock = threading.Lock()
         self._ensure_header()
 
@@ -476,6 +640,10 @@ class AuditLog:
         if not self.path.exists():
             with self._lock:
                 if not self.path.exists():
+                    try:
+                        self.path.parent.mkdir(parents=True, exist_ok=True)
+                    except OSError:
+                        pass
                     with self.path.open("w", newline="", encoding="utf-8-sig") as fp:
                         csv.writer(fp).writerow(self.HEADER)
 

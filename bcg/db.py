@@ -161,13 +161,14 @@ CREATE TABLE IF NOT EXISTS ai_batches (
     rows_applied INTEGER NOT NULL DEFAULT 0,
     state       TEXT NOT NULL DEFAULT 'pending',  -- pending/exported/imported/applied/rejected
     dir         TEXT NOT NULL DEFAULT '',
-    rejected_at TEXT NOT NULL DEFAULT ''
+    rejected_at TEXT NOT NULL DEFAULT '',
+    origin      TEXT NOT NULL DEFAULT 'auto'      -- auto/手动 manual 分片流
 );
 """
 
 
 def db_path() -> Path:
-    return store.app_dir() / DB_NAME
+    return store.db_dir() / DB_NAME
 
 
 def _now() -> str:
@@ -219,6 +220,12 @@ class DB:
                 pass
             self._local.conn = None
 
+    def relocate(self, path: Path | str) -> None:
+        """数据库被移动到新位置后，把共享实例指过去并重新打开连接。"""
+        self.close()
+        self.path = Path(path)
+        self._init_schema()
+
     def _init_schema(self) -> None:
         with self._write_lock:
             self.conn.executescript(_SCHEMA)
@@ -228,6 +235,7 @@ class DB:
             self._migrate_media_counts()
             self._migrate_hits_prefix()
             self._migrate_cursor_origin()
+            self._migrate_batch_origin()
             row = self.conn.execute(
                 "SELECT v FROM meta WHERE k='schema_version'").fetchone()
             if row is None:
@@ -313,6 +321,15 @@ class DB:
             self.conn.execute(
                 "ALTER TABLE cursors ADD COLUMN ps INTEGER NOT NULL DEFAULT 0")
         self.conn.commit()
+
+    def _migrate_batch_origin(self) -> None:
+        """老库给 ai_batches 补 origin 列，默认按自动批次算（旧版本只有自动分片）。"""
+        cols = {r["name"] for r in
+                self.conn.execute("PRAGMA table_info(ai_batches)").fetchall()}
+        if "origin" not in cols:
+            self.conn.execute(
+                "ALTER TABLE ai_batches ADD COLUMN origin TEXT NOT NULL DEFAULT 'auto'")
+            self.conn.commit()
 
     def _migrate_hits_prefix(self) -> None:
         """把老库里「硬:/软:」前缀剥掉，只留规则名。
@@ -798,12 +815,14 @@ class DB:
 
     # ---------------- 写：AI 批次 ----------------
 
-    def add_batch(self, batch: str, scope: str, rows_sent: int, folder: str) -> None:
+    def add_batch(self, batch: str, scope: str, rows_sent: int, folder: str,
+                  origin: str = "auto") -> None:
         with self._write_lock:
             self.conn.execute(
                 "INSERT OR REPLACE INTO ai_batches(batch, created_at, scope,"
-                " rows_sent, state, dir) VALUES(?,?,?,?,'exported',?)",
-                (batch, _now(), scope, int(rows_sent), folder))
+                " rows_sent, state, dir, origin) VALUES(?,?,?,?,'exported',?,?)",
+                (batch, _now(), scope, int(rows_sent), folder,
+                 "manual" if str(origin or "").lower() == "manual" else "auto"))
             self.conn.commit()
 
     def finish_batch(self, batch: str, rows_back: int, rows_applied: int,
@@ -1077,7 +1096,8 @@ class DB:
     def review_pool(self, scope: str = "rest", soft_limit: int = 0,
                     include_suspect: bool | None = None,
                     since: int = 0, until: int = 0,
-                    kinds: Sequence[str] = ()) -> list[dict[str, Any]]:
+                    kinds: Sequence[str] = (),
+                    order: str = "newest") -> list[dict[str, Any]]:
         """挑出要送 AI 的行。规则只写在这一处，别处不许绕。
 
         两挡，就是界面下拉那两个：
@@ -1089,6 +1109,11 @@ class DB:
 
         verdict_source='rule' 是共同条件：只送「还没人动过」的行，
         否则 AI 判过一遍的下次还在池子里，每天重送一遍，额度白烧。
+
+        order：
+        - newest（界面手动导出默认）：最新评论优先。
+        - oldest（自动化专用）：按评论时间从旧到新，跟上扫描水位顺序，
+          旧积压不会被新评论插队，扫到的待复核行最终都能轮到。
         """
         if include_suspect is not None:      # 老签名兼容
             scope = "all" if include_suspect else "rest"
@@ -1108,8 +1133,9 @@ class DB:
         if len(clean) == 1:
             where += " AND kind=?"
             args.append(clean[0])
+        direction = "ASC" if str(order or "").lower() == "oldest" else "DESC"
         sql = (f"SELECT {self._COLS} FROM results WHERE {where}"
-               " ORDER BY ctime DESC")
+               f" ORDER BY ctime {direction}, key ASC")
         if soft_limit:
             sql += f" LIMIT {int(soft_limit)}"
         return [dict(r) for r in self.conn.execute(sql, tuple(args)).fetchall()]

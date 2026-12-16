@@ -25,18 +25,33 @@ if errorlevel 1 (
     exit /b 1
 )
 
-echo [2/3] 生成 exe...
-python -m PyInstaller --clean --noconfirm bili_comment_guard.spec
+echo [2/3] 生成 exe（先输出到临时目录，避免覆盖安装目录里的 data，也不碰 C 盘）...
+set "STAGE=%~dp0build_stage_%RANDOM%"
+set "PYINSTALLER_CONFIG_DIR=%~dp0build_cache"
+set "TEMP=%~dp0build_tmp"
+set "TMP=%~dp0build_tmp"
+if not exist "%TEMP%" mkdir "%TEMP%"
+if exist "%STAGE%" rmdir /s /q "%STAGE%"
+python -m PyInstaller --clean --noconfirm --distpath "%STAGE%" bili_comment_guard.spec
 if errorlevel 1 (
     echo [错误] 打包失败，看上面的报错
     pause
     exit /b 1
 )
+if not exist "dist\BiliCommentGuard" mkdir "dist\BiliCommentGuard"
+robocopy "%STAGE%\BiliCommentGuard" "dist\BiliCommentGuard" /MIR /XD data /R:1 /W:1 /NFL /NDL /NJH /NJS /NP >nul
+if errorlevel 8 (
+    echo [错误] 覆盖安装目录失败
+    pause
+    exit /b 1
+)
+rmdir /s /q "%STAGE%" >nul 2>nul
+rmdir /s /q "%~dp0build_tmp" >nul 2>nul
 
 echo [3/3] 完成
 echo.
 echo 成品在： dist\BiliCommentGuard\
 echo 双击 dist\BiliCommentGuard\BiliCommentGuard.exe 就能用。
-echo 第一次运行会在同目录生成 data\ 文件夹（配置、审计日志、报表都在里面）。
+echo 数据默认就在 dist\BiliCommentGuard\data\（重打包不会删掉 data）。
 echo.
 pause

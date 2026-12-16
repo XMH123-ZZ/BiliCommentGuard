@@ -1104,3 +1104,192 @@ EN.update({
     '界面处理一条消息时出错（不影响其它消息）：': 'Error while handling a message (other messages unaffected): ',
     '消息轮询出错：': 'Message polling error: ',
 })
+
+EN.update({
+    '启用每天自动扫描': 'Enable daily auto-scan',
+    '扫描时间': 'Scan time',
+    'HH:MM（24 小时制）': 'HH:MM (24-hour)',
+    '外观与语言': 'Appearance & Language',
+    '连旧审计一起清': 'Also clean old audit logs',
+    '缓存保留天数': 'Keep cache for',
+    '审计保留天数': 'Keep audit logs for',
+    '天（超出的清掉）': 'days (older files cleaned)',
+})
+
+EN.update({
+    '翻成界面语言，走上面那个 AI 接口；译文会缓存，同样的文字只翻一次。接口没配好时这个开关不生效。':
+        'Translates into the interface language through the AI endpoint above; results are cached so the same text is only translated once. Does nothing until the endpoint is configured.',
+})
+
+EN.update({
+    '刷新占用': 'Refresh usage',
+    '清理旧审计': 'Clean old logs',
+})
+
+EN.update({
+    'Windows 后台自动扫描': 'Windows background auto-scan',
+    '计划任务：正在检查…': 'Scheduled task: checking…',
+    '计划任务：正在同步…': 'Scheduled task: syncing…',
+    '计划任务：仅 Windows 支持后台计划任务': 'Scheduled task: Windows only',
+    '计划任务：已注册（每天 {t}，关闭软件也会运行）':
+        'Scheduled task: registered (daily at {t}; runs even when closed)',
+    '计划任务：未注册（保存设置或点「同步计划任务」）':
+        'Scheduled task: not registered (save settings or click “Sync scheduled task”)',
+    '计划任务：未注册（启用并保存后自动创建）':
+        'Scheduled task: not registered (auto-created when enabled and saved)',
+    '计划任务同步失败：{e}': 'Scheduled task sync failed: {e}',
+    '同步计划任务': 'Sync scheduled task',
+    '扫描时间格式不对，要 HH:MM（24 小时制）':
+        'Bad scan time; use HH:MM (24-hour)',
+    '关闭软件后由 Windows 计划任务到点启动扫描，完成后自动退出；电脑关机或睡眠错过时，开机/唤醒后补跑。无需管理员权限。':
+        'After the app is closed, Windows Task Scheduler starts the scan at the set time and the process exits when done. '
+        'If the PC was off or asleep, it catches up after boot or wake. No administrator rights required.',
+    '设置已保存，但 Windows 计划任务同步失败：{e}':
+        'Settings saved, but syncing the Windows scheduled task failed: {e}',
+    'Windows 计划任务已注册：每天 {t}': 'Windows scheduled task registered: daily at {t}',
+    '已移除 Windows 计划任务': 'Windows scheduled task removed',
+    '仅 Windows 支持后台计划任务': 'Background scheduled task is only supported on Windows',
+})
+
+EN.update({
+    '数据库位置': 'Database location',
+    '缓存与垃圾位置': 'Cache & junk location',
+    '选择位置并移动': 'Choose folder & move',
+    '选择数据库存放位置': 'Choose database folder',
+    '选择缓存与垃圾存放位置': 'Choose cache folder',
+    '数据库已经在这个位置了': 'The database is already in this folder',
+    '缓存与垃圾已经在这个位置了': 'Cache & junk are already in this folder',
+    '目标位置已经有 {name}：\n{v1}': 'The target folder already contains {name}:\n{v1}',
+    '还有任务在跑，先停止再移动数据库': 'A task is still running; stop it before moving the database',
+    '还有任务在跑，先停止再移动缓存与垃圾': 'A task is still running; stop it before moving cache & junk',
+    '移动数据库': 'Move database',
+    '移动缓存与垃圾': 'Move cache & junk',
+    '把数据库从\n{v1}\n移动到\n{v2}？\n\n老文件会改名留底（bcg.db.bak-时间），移动后立即生效。':
+        'Move the database from\n{v1}\nto\n{v2}?\n\nThe old file is kept as a backup (bcg.db.bak-time). Takes effect immediately.',
+    '把缓存与垃圾（封面 / 表情 / 配图 / 审计 CSV）从\n{v1}\n移动到\n{v2}？\n\n移动后立即生效。':
+        'Move cache & junk (covers / emotes / pictures / audit CSV) from\n{v1}\nto\n{v2}?\n\nTakes effect immediately.',
+    '数据库已移动到：{v1}（旧库留底：{v2}）': 'Database moved to: {v1} (old copy kept at: {v2})',
+    '缓存与垃圾已移动到：{v1}（搬运 {v2} 个文件）': 'Cache & junk moved to: {v1} ({v2} files)',
+    '数据库没有打开': 'Database is not open',
+    '移动失败': 'Move failed',
+})
+
+EN.update({
+    '自动化': 'Automation',
+    '启用自动化': 'Enable automation',
+    '自动分片（生成 AI 复核批次）': 'Auto-batch (export AI review batches)',
+    '每片条数': 'Rows per batch',
+    '手动分片': 'Manual batch',
+    '手动分片（全量导出未处理）': 'Manual batch (export all unprocessed)',
+    '待复核 {p} 条（{g} · {k}）　手动待回收 {o} 个文件':
+        'To review {p} ({g} · {k})   manual files to collect {o}',
+    '已手动分片 {n} 条（{g} · 规则命中 {s} + 无命中 {m}）→ manual/{p}':
+        'Manual batch exported: {n} rows ({g} · rule hit {s} + no hit {m}) -> manual/{p}',
+    '没找到 manual/*_out.jsonl：把文件交给 AI 改完，存成同名加 _out':
+        'No manual/*_out.jsonl found: let the AI edit the file, then save with an _out suffix',
+    '自动处理按扫描先后从旧到新逐片跑完，扫到多少待复核就处理多少；每片条数只决定单片大小。':
+        'Auto-processing runs batch by batch in scan order (oldest first) until all pending rows are done; rows per batch only sets the size of one batch.',
+    '自动回采（采纳 AI 结果）': 'Auto-collect (apply AI results)',
+    '自动删除（判定不正常的行）': 'Auto-delete (rows judged abnormal)',
+    '内置 AI 直接处理（不用豆包定时任务）':
+        'Use built-in AI directly (skip the Doubao scheduled task)',
+    '豆包定时任务（AI 复核）': 'Doubao scheduled task (AI review)',
+    '复制提示词，在豆包定时任务里选本机执行、时间设在扫描时间之后（如 04:00），粘贴保存即可。豆包写完复核结果后会自动调用 --auto-collect 回采并删除。':
+        'Copy the prompt, create a local Doubao scheduled task after the scan time (e.g. 04:00), and paste it. After writing the review results, Doubao runs --auto-collect to import and delete automatically.',
+    '复制豆包提示词': 'Copy Doubao prompt',
+    'Windows 后台自动化': 'Windows background automation',
+    '关闭软件后由 Windows 计划任务到点启动，跑完「回采→删除→扫描/日报→分片」后自动退出；电脑关机或睡眠错过时，开机/唤醒后补跑。无需管理员权限。自动删除遵守删除页的演练模式、白名单、置顶保护、限速和每日上限。':
+        'After the app is closed, Windows Task Scheduler starts the full cycle at the set time (collect → delete → scan/report → batch) and exits when done. Missed runs catch up after boot or wake. No admin rights required. Auto-delete respects dry-run, whitelist, pinned protection, rate limit and daily limit from the Delete page.',
+    '自动化：还没跑过': 'Automation: not run yet',
+    '自动化：上次 {t} · {v} · 评论 {c} / 弹幕 {d} · 回采 {r} · AI/分片 {a} · 删除 {x}':
+        'Automation: last {t} · {v} · comments {c} / danmaku {d} · collected {r} · AI/batch {a} · deleted {x}',
+    '部分完成/失败': 'partial / failed',
+    '当前删除设置：演练模式（自动删除只演练，不会真删）；要真删请到「删除」页关闭演练模式并保存。':
+        'Delete mode: dry-run (auto-delete only simulates and never really deletes). To really delete, turn off dry-run on the Delete page and save.',
+    '当前删除设置：实际删除（到期会真实删除判定不正常的评论和弹幕，且不可恢复）。':
+        'Delete mode: real deletion (abnormal comments and danmaku are permanently deleted when due).',
+    '自动化开始（{src}）：回采 → 删除 → 扫描/日报 → 分片/AI':
+        'Automation started ({src}): collect → delete → scan/report → batch/AI',
+    '自动化完成': 'Automation finished',
+    '自动分片已生成：{b}（{n} 条），等豆包定时任务处理':
+        'AI batch created: {b} ({n} rows), waiting for the Doubao scheduled task',
+    '自动分片已生成：{b}（{n} 条），等{tool}处理':
+        'AI batch created: {b} ({n} rows), waiting for {tool}',
+    '自动分片：没有待复核的行': 'Auto-batch: no rows awaiting review',
+    '内置 AI 已处理 {n} 条（采纳 {a} 条）':
+        'Built-in AI processed {n} rows ({a} applied)',
+    '自动化部分完成（有步骤失败）：{e}':
+        'Automation partially completed (some steps failed): {e}',
+    '复制失败': 'Copy failed',
+    '已复制': 'Copied',
+    '豆包提示词已复制，请到豆包定时任务里选择本机执行并粘贴保存':
+        'Doubao prompt copied; create a local Doubao scheduled task and paste it',
+    '豆包提示词已复制。\n\n在豆包定时任务里新建任务：\n· 标题：{t}\n· 执行环境：本机\n· 时间：比扫描时间晚 30–60 分钟（如 04:00）\n· 把刚复制的提示词粘贴到任务内容里即可。\n\n提示词里已带本机复核目录和 --auto-collect 命令。':
+        'Doubao prompt copied.\n\nCreate a scheduled task in Doubao:\n· Title: {t}\n· Runtime: local\n· Time: 30–60 minutes after the scan time (e.g. 04:00)\n· Paste the copied prompt as the task content.\n\nThe prompt already includes the local review folder and the --auto-collect command.',
+    'C 盘禁止写入任何数据，请选择其它盘存放。':
+        'Writing any data to the C: drive is forbidden. Please choose another drive.',
+    '自动化断点（当前进度）': 'Automation checkpoints',
+    '扫描 / 日报': 'Scan / report',
+    '自动分片': 'Auto-batch',
+    '豆包复核': 'Doubao review',
+    '自动回采': 'Auto-collect',
+    '自动删除': 'Auto-delete',
+    '完成': 'Done',
+    '处理中': 'Running',
+    '等待': 'Waiting',
+    '失败': 'Failed',
+    '注意': 'Attention',
+    '跳过': 'Skipped',
+    'AI 复核工具': 'AI review tool',
+    '自定义工具名称（选「其他 AI」时填写）':
+        'Custom tool name (used with Other AI)',
+    '豆包': 'Doubao',
+    '其他 AI': 'Other AI',
+    '其他 AI 工具': 'Other AI tool',
+    '通义千问': 'Qwen',
+    '内置 AI 直接处理（不用外部 AI 工具）':
+        'Use built-in AI directly (skip external AI tools)',
+    '{tool}定时任务（AI 复核）': '{tool} scheduled task (AI review)',
+    '复制提示词，粘贴到 {tool} 的定时任务/自动执行工具里，时间设在扫描时间之后（如 04:00）。如果没有本机定时执行，也可以每次手动发给 {tool}。完成后会调用 --auto-collect 回采并删除。':
+        'Copy the prompt into {tool}\'s scheduled task or automation tool, set after the scan time (e.g. 04:00). If it cannot run locally on a schedule, you can also paste the prompt into {tool} manually each time. When done it calls --auto-collect to import and delete.',
+    '复制 {tool} 提示词': 'Copy {tool} prompt',
+    '{tool}复核': '{tool} review',
+    '{tool}提示词已复制，请到 {tool} 里选择本机定时执行并粘贴保存':
+        '{tool} prompt copied; create a local scheduled task in {tool} and paste it',
+    '{tool}提示词已复制。\n\n在 {tool} 里新建定时任务/自动化：\n· 标题：{t}\n· 执行环境：本机\n· 时间：比扫描时间晚 30–60 分钟（如 04:00）\n· 粘贴刚复制的提示词并保存。\n\n提示词里已带本机复核目录和 --auto-collect 命令。没有本机定时执行功能时，也可以每次手动发给 {tool}。':
+        '{tool} prompt copied.\n\nCreate a scheduled task or automation in {tool}:\n· Title: {t}\n· Runtime: local\n· Time: 30–60 minutes after the scan time (e.g. 04:00)\n· Paste the copied prompt and save.\n\nThe prompt includes the local review folder and the --auto-collect command. If {tool} cannot run locally on a schedule, you can also paste the prompt manually each time.',
+    '任务提示词': 'Task prompt',
+    '全能版': 'Full',
+    '省 token 版': 'Token-saving',
+    '复制豆包提示词（{mode}）': 'Copy Doubao prompt ({mode})',
+    '复制 {tool} 提示词（{mode}）': 'Copy {tool} prompt ({mode})',
+    '当前提示词：{mode}（在「任务提示词」里切换）':
+        'Current prompt: {mode} (switch under Task prompt)',
+    '豆包提示词（{mode}）已复制，请到豆包定时任务里选择本机执行并粘贴保存':
+        'Doubao prompt ({mode}) copied; create a local Doubao scheduled task and paste it',
+    '导出排序': 'Export sorting',
+    '保持当前顺序': 'Keep current order',
+    '排序字段': 'Sort by',
+    '排序方向': 'Direction',
+    '已导出 {v1}（{v2} 条，按「{v3}」{v4}排序）':
+        'Exported {v1} ({v2} rows, sorted by "{v3}" {v4})',
+    '已导出 {v1}（{v2} 条，保持原顺序）':
+        'Exported {v1} ({v2} rows, original order)',
+    '数据目录说明（哪些不能删）': 'Data folder guide (what not to delete)',
+    '核心 · 勿删': 'Core · DO NOT DELETE',
+    'bcg.db（全部记录） · config.json（设置和登录 Cookie） · keywords.txt（自定义词库）':
+        'bcg.db (all records) · config.json (settings & login cookies) · keywords.txt (custom word list)',
+    '可清理 · 正在用的别删': 'Cleanable · keep active ones',
+    'review（已回采的旧分片） · cli（上次运行结果） · reports（日报） · audit_*.csv（删除审计）':
+        'review (collected old shards) · cli (last run result) · reports (daily reports) · audit_*.csv (delete audit)',
+    '可删 · 自动重建': 'Deletable · rebuilds itself',
+    'covers / emotes / pictures（缓存） · bcg.db.bak-*（确认主库正常后的旧备份）':
+        'covers / emotes / pictures (cache) · bcg.db.bak-* (old DB backup, delete after confirming the main DB is fine)',
+    '说明文件：{v1}（每次启动自动检查，误删会自动补回）':
+        'Guide file: {v1} (checked on every launch; recreated if deleted)',
+    '打开数据目录': 'Open data folder',
+    '重新生成说明文件': 'Rebuild guide file',
+    '生成失败：请检查数据目录是否可写':
+        'Failed to generate: check whether the data folder is writable',
+    '说明文件已重新生成：{v1}': 'Guide file rebuilt: {v1}',
+})

@@ -15,7 +15,7 @@ from typing import Any
 import requests
 
 from .media import HEADERS, normalize_url
-from .store import app_dir
+from .store import app_dir, cache_dir as storage_cache_dir
 
 WIDTH, HEIGHT = 176, 99          # 16:9，平台列表缩略图差不多是这个比例
 
@@ -76,7 +76,7 @@ def pub_date(created: Any) -> str:
 
 
 def cache_dir() -> Path:
-    return app_dir() / "covers"
+    return storage_cache_dir() / "covers"
 
 
 # 平台图片 CDN 支持在地址后面追加 @宽w_高h_1c.jpg 让服务端直接给缩略图。

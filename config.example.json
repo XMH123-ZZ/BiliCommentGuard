@@ -14,7 +14,20 @@
     "max_pages": 0,
     "max_retries": 3,
     "include_sub": true,
-    "sub_page_size": 20
+    "sub_page_size": 20,
+    "daily_enabled": false,
+    "daily_time": "03:00",
+    "daily_danmaku": true
+  },
+  "auto": {
+    "export_enabled": true,
+    "collect_enabled": true,
+    "delete_enabled": true,
+    "ai_direct": false,
+    "ai_tool": "doubao",
+    "ai_tool_name": "",
+    "prompt_mode": "full",
+    "batch_size": 200
   },
   "rules": {
     "logic": "any",

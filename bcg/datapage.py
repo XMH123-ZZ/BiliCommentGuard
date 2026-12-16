@@ -17,6 +17,7 @@ from . import db as dbmod
 from . import dialogs as messagebox      # 自己画的主题化对话框（深色 + 中英按钮）
 from . import i18n
 from . import review as rev
+from . import store
 from . import theme
 from . import translate
 from .datepick import attach_date_picker
@@ -375,7 +376,7 @@ class DataPage(tk.Frame):
         grid = tk.Frame(bar, bg=C["canvas"])
         grid.pack(side="left", anchor="n")
         specs = (
-            ("生成分片", self._on_export, 10),
+            ("手动分片", self._on_export, 10),
             ("回收并采纳", self._on_collect, 11),
             ("AI 自动复核", self._on_ai, 11),
             ("清空断点", self._on_clear_ck, 9),
@@ -512,9 +513,10 @@ class DataPage(tk.Frame):
             scope, soft_limit = self._scope_args()
             st = self.db.review_stats()
             pend = min(self._pending_count(), 99999)
-            outs = len(rev.find_out_files())
+            outs = len(rev.find_out_files(origin=rev.ORIGIN_MANUAL))
             last = self.db.conn.execute(
                 "SELECT batch, state, rows_applied, rows_sent FROM ai_batches"
+                " WHERE origin='manual'"
                 " ORDER BY created_at DESC LIMIT 1").fetchone()
             tail = ""
             if last:
@@ -535,7 +537,7 @@ class DataPage(tk.Frame):
                 a=f"{st['ai_changed']:,}"))
             bounds = self._range_bounds(alert=False)
             rng = bounds[2] if bounds else tr("全部")
-            parts.append(trf("待复核 {p} 条（{g} · {k}）　待回收 {o} 个文件",
+            parts.append(trf("待复核 {p} 条（{g} · {k}）　手动待回收 {o} 个文件",
                              p=f"{pend:,}", g=rng, k=self.var_kind.get(), o=outs)
                          + tail)
             self.lbl_review.configure(text="　·　".join(parts))
@@ -570,26 +572,27 @@ class DataPage(tk.Frame):
         try:
             r = rev.export(self.db, scope=scope, soft_limit=soft_limit,
                            since=since, until=until,
-                           kinds=self._kind_values(), label=label)
+                           kinds=self._kind_values(), label=label,
+                           origin=rev.ORIGIN_MANUAL)
         except Exception as exc:
             messagebox.showerror(tr("导出失败"), str(exc))
             return
         if not r["rows"]:
             self._set_review(tr("没有可送审的行（规则命中的已判违规，这条路上不送）"))
             return
-        self._set_review(trf("已导出 {n} 条（{g} · 规则命中 {s} + 无命中 {m}）→ {p}",
+        self._set_review(trf("已手动分片 {n} 条（{g} · 规则命中 {s} + 无命中 {m}）→ manual/{p}",
                              n=r["rows"], g=label, s=r["soft"], m=r["none"],
                              p=Path_for_show(r["path"])))
         self._refresh_review_label()
 
     def _collect_now(self) -> dict | None:
         try:
-            c = rev.collect(self.db)
+            c = rev.collect(self.db, origin=rev.ORIGIN_MANUAL)
         except Exception as exc:
             messagebox.showerror(tr("回收失败"), str(exc))
             return None
         if not c["rows"]:
-            self._set_review(tr("没找到 *_out.jsonl：把文件交给 AI 改完，存成同名加 _out"))
+            self._set_review(tr("没找到 manual/*_out.jsonl：把文件交给 AI 改完，存成同名加 _out"))
             return None
         return c
 
@@ -1270,6 +1273,9 @@ class DataPage(tk.Frame):
             initialfile=time.strftime("明细_%Y%m%d_%H%M%S.csv"),
             filetypes=[(tr("CSV 文件"), "*.csv"), (tr("所有文件"), "*.*")])
         if not path:
+            return
+        if store.c_guard_enabled() and store.is_c_path(path):
+            messagebox.showerror(tr("导出明细"), tr("C 盘禁止写入任何数据，请选择其它盘存放。"))
             return
         names = [c[0] for c in DETAIL_COLS]
         shown = [n for n in self._col_order if n not in self._col_hidden]

@@ -21,7 +21,8 @@ class _Base(unittest.TestCase):
         self.app = self.tmp / "app"
         self.app.mkdir()
         self._saved = {k: os.environ.get(k) for k in
-                       ("BCG_HOME", store.APP_ROOT_ENV, store.NO_LAST_ENV)}
+                       ("BCG_HOME", store.APP_ROOT_ENV, store.NO_LAST_ENV,
+                        "LOCALAPPDATA")}
         os.environ.pop("BCG_HOME", None)
         os.environ[store.APP_ROOT_ENV] = str(self.app)
         os.environ[store.NO_LAST_ENV] = "1"
@@ -103,11 +104,37 @@ class ResolutionTest(_Base):
         self.assertEqual(src, "portable")
         self.assertEqual(data, self.app / store.DATA_DIR_NAME)
 
-    def test_nothing_available_uses_default_root(self) -> None:
+    def test_nothing_available_uses_install_dir_as_default(self) -> None:
         home, data, src = store.resolve_home()
         self.assertEqual(src, "default")
-        self.assertEqual(home, store.default_root())
-        self.assertEqual(data, store.default_root() / store.DATA_DIR_NAME)
+        self.assertEqual(store.default_root(), self.app)
+        self.assertEqual(home, self.app)
+        self.assertEqual(data, self.app / store.DATA_DIR_NAME)
+
+    def test_default_root_is_program_dir_not_localappdata(self) -> None:
+        os.environ["LOCALAPPDATA"] = str(self.tmp / "fake_local")
+        store.reset_home_cache()
+        self.assertEqual(store.default_root(), self.app)
+        self.assertNotIn("fake_local", str(store.default_root()))
+        p = store._last_home_path()
+        self.assertNotIn("fake_local", str(p))
+        self.assertEqual(p, self.app.parent / store.LAST_HOME_NAME)
+
+    def test_c_drive_paths_are_forbidden_when_guard_on(self) -> None:
+        old = os.environ.pop(store.ALLOW_C_ENV, None)
+        try:
+            with self.assertRaises(ValueError):
+                store.ensure_not_c("C:\\Temp\\Local\\x", "数据目录")
+            with self.assertRaises(ValueError):
+                store.write_pointer("C:\\Temp\\BiliCommentGuard")
+            with self.assertRaises(ValueError):
+                store.set_db_dir("C:\\Temp\\bcg_db")
+            with self.assertRaises(ValueError):
+                store.set_cache_dir("C:\\Temp\\bcg_cache")
+        finally:
+            if old is not None:
+                os.environ[store.ALLOW_C_ENV] = old
+            store.reset_home_cache()
 
     def test_app_dir_creates_and_caches(self) -> None:
         os.environ["BCG_HOME"] = str(self.tmp / "h")

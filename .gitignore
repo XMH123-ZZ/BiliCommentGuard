@@ -9,6 +9,7 @@ config.json
 config.json.bak*
 config.*.bak*
 keywords.txt
+bcg.home
 
 # ---- 打包产物 ----
 dist/

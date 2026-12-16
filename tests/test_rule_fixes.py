@@ -148,5 +148,33 @@ class RuleModelTest(unittest.TestCase):
         self.assertFalse(loose.is_whole_text())
 
 
+class DiversionHomepageVariantsTest(unittest.TestCase):
+    """「看我主页」及其变体（加主页 / ➕主页）都得判不正常。"""
+
+    def test_homepage_variants_hit(self):
+        eng = engine(["导流关键词"])
+        for text in ["看我主页", "回复 @拉噜噜嗎 :➕主页", "回复 @原神-启动- :➕主页",
+                     "回复 @乐途凑哦哦哦 :加主页q", "加个主页", "加我主页", "＋主页"]:
+            self.assertTrue(eng.match(text).matched, text)
+
+    def test_plain_homepage_chatter_passes(self):
+        eng = engine(["导流关键词"])
+        for text in ["这个主页排版好看", "主页更新了", "主页 1 🐶快交个朋友🐶"]:
+            self.assertFalse(eng.match(text).matched, text)
+
+    def test_old_pattern_upgrades_to_new(self):
+        from bcg import rules
+        self.assertEqual(
+            rules.upgrade_pattern("导流关键词", rules.LEGACY_DIVERSION_PATTERN),
+            rules.DIVERSION_PATTERN)
+        self.assertIsNone(rules.upgrade_pattern("导流关键词", "我自己改过的正则"))
+
+    def test_suspect_marks_homepage_variants(self):
+        from bcg import suspect
+        for text in ["➕主页", "加主页q", "看我主页"]:
+            self.assertTrue(suspect.is_suspect(text), text)
+            self.assertIn("站外引流", suspect.scan(text), text)
+
+
 if __name__ == "__main__":
     unittest.main()

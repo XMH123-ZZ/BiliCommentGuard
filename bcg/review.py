@@ -7,10 +7,12 @@
 3. AI 没返回的行 = 没处理，保持原判，不算通过。
 4. 每条改动都写进 verdict_history，可以按批次整体撤销。
 
-文件约定（都在 data/review/ 下）：
+文件约定（都在 data/review/ 下，手动和自动分开）：
 
-    in_20261211_1315.jsonl        送出去的（一行一条）
-    in_20261211_1315_out.jsonl    AI 改完的（同名的 _out 后缀，回收时按这个找）
+    auto/in_auto_日期_时间.jsonl        自动分片送出去的（按扫描先后、每片 N 条）
+    auto/in_auto_日期_时间_out.jsonl    AI 改完的
+    manual/in_manual_日期_时间.jsonl    数据页/CLI 手动分片（把筛选出的未处理行全导出）
+    manual/in_manual_日期_时间_out.jsonl
 """
 
 from __future__ import annotations
@@ -45,8 +47,24 @@ _BAD_WORDS = {"不正常", "违规", "bad", "violation", "violate", "true", "1",
 
 
 def review_dir(base: Path | None = None) -> Path:
-    """复核文件目录，默认 data/review/。"""
+    """复核文件总目录，默认 data/review/（状态标记文件也在这里）。"""
     d = (Path(base) if base else _data_dir()) / DIRNAME
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+ORIGIN_AUTO = "auto"
+ORIGIN_MANUAL = "manual"
+
+
+def origin_name(origin: str | None) -> str:
+    """手动/自动两种分片流，只认这两个值。"""
+    return ORIGIN_AUTO if str(origin or "").strip().lower() == ORIGIN_AUTO else ORIGIN_MANUAL
+
+
+def origin_dir(base: Path | None = None, origin: str = ORIGIN_MANUAL) -> Path:
+    """手动和自动分片各用各的子目录，互不覆盖、互不阻塞。"""
+    d = review_dir(base) / origin_name(origin)
     d.mkdir(parents=True, exist_ok=True)
     return d
 
@@ -61,6 +79,21 @@ def _data_dir() -> Path:
 
 def new_batch_id(stamp: str | None = None) -> str:
     return stamp or time.strftime("%Y%m%d_%H%M%S")
+
+
+def _unique_batch_id(d: Path, prefix: str = ORIGIN_MANUAL) -> str:
+    """同一秒内连续导出时也不能撞名：撞了会覆盖上一批输入文件。
+
+    批次号带 manual_ / auto_ 前缀，在数据页、状态和日志里一眼能分清来源。
+    """
+    base = f"{prefix}_{new_batch_id()}"
+    if not (d / f"in_{base}.jsonl").exists():
+        return base
+    for i in range(1, 1000):
+        cand = f"{base}_{i:02d}"
+        if not (d / f"in_{cand}.jsonl").exists():
+            return cand
+    return f"{base}_{int(time.time() * 1000) % 1000000}"
 
 
 def normalize(value: Any) -> str:
@@ -79,23 +112,30 @@ def export(db: dbmod.DB, scope: str = "rest", soft_limit: int = 0,
            base: Path | None = None,
            include_suspect: bool | None = None,
            since: int = 0, until: int = 0,
-           kinds: Sequence[str] = (), label: str = "") -> dict[str, Any]:
-    """把要送审的行写成 JSONL，返回 {batch, path, rows, soft, none}。
+           kinds: Sequence[str] = (), label: str = "",
+           order: str = "newest", origin: str = ORIGIN_MANUAL) -> dict[str, Any]:
+    """把要送审的行写成 JSONL，返回 {batch, path, rows, soft, none, origin}。
 
+    手动分片（默认 origin=manual）：soft_limit 默认 0 = 把当前筛选范围内
+    所有还没被 AI/人工改过的行一次全导出，写到 review/manual/。
+    自动分片（origin=auto）：由 automation.auto_export 调用，每片条数受设置限制、
+    按扫描先后从旧到新，写到 review/auto/。
     取数规则全在 db.review_pool() 里，就两挡：
     rest = 只送规则没命中的；all = 全部送（规则命中的也送，但写库时锁着）。
     since / until / kinds 是数据页上选的那段范围 —— 选了什么就只导什么。
     """
+    o = origin_name(origin)
     rows = db.review_pool(scope=scope, soft_limit=soft_limit,
                           include_suspect=include_suspect,
-                          since=since, until=until, kinds=kinds)
+                          since=since, until=until, kinds=kinds,
+                          order=order)
     soft = sum(1 for r in rows if str(r.get("hits") or ""))
     none = len(rows) - soft
     scope_txt = f"规则命中 {soft} + 无命中 {none}"
     if label:
         scope_txt = f"{label} · {scope_txt}"
-    batch = new_batch_id()
-    d = review_dir(base)
+    d = origin_dir(base, o)
+    batch = _unique_batch_id(d, o)
     p = d / f"in_{batch}.jsonl"
     with open(p, "w", encoding="utf-8", newline="\n") as f:
         for r in rows:
@@ -113,9 +153,9 @@ def export(db: dbmod.DB, scope: str = "rest", soft_limit: int = 0,
                 "vu": "?",
             }, ensure_ascii=False) + "\n")
     if rows:
-        db.add_batch(batch, scope_txt, len(rows), str(d))
+        db.add_batch(batch, scope_txt, len(rows), str(d), origin=o)
     return {"batch": batch, "path": str(p), "rows": len(rows),
-            "soft": soft, "none": none}
+            "soft": soft, "none": none, "origin": o}
 
 
 def _iter_objects(text: str) -> Iterable[dict[str, Any]]:
@@ -194,28 +234,67 @@ def parse(text: str, valid_keys: set[str] | None = None) -> tuple[list[dict], in
     return items, dropped
 
 
-def find_out_files(base: Path | None = None) -> list[tuple[str, Path]]:
-    """找所有 *_out.jsonl，按时间倒序，返回 [(batch, path)]。"""
-    d = review_dir(base)
+def _search_dirs(base: Path | None, origin: str | None = None,
+                 extra: str = "") -> list[Path]:
+    """参与查找的目录：指定 origin 只看对应子目录，否则手动+自动+旧根目录。"""
+    root = review_dir(base)
+    dirs: list[Path] = []
+    if extra:
+        dirs.append(Path(extra))
+    if origin:
+        dirs.append(root / origin_name(origin))
+    else:
+        dirs.extend([root / ORIGIN_MANUAL, root / ORIGIN_AUTO, root])
+    # 去重但保持顺序
+    out: list[Path] = []
+    for d in dirs:
+        if d not in out:
+            out.append(d)
+    return out
+
+
+def find_out_files(base: Path | None = None,
+                   origin: str | None = None) -> list[tuple[str, Path]]:
+    """找 *_out.jsonl，按时间倒序，返回 [(batch, path)]。
+
+    origin 给了就只找手动或自动子目录；不给就两边和旧根目录都找。
+    """
     out: list[tuple[str, Path]] = []
-    for p in sorted(d.glob("in_*_out.jsonl"), key=lambda x: x.stat().st_mtime,
-                    reverse=True):
-        batch = p.name[len("in_"):-len("_out.jsonl")]
-        out.append((batch, p))
+    for d in _search_dirs(base, origin):
+        if not d.exists():
+            continue
+        for p in d.glob("in_*_out.jsonl"):
+            batch = p.name[len("in_"):-len("_out.jsonl")]
+            out.append((batch, p))
+    out.sort(key=lambda x: x[1].stat().st_mtime, reverse=True)
     return out
 
 
 def collect(db: dbmod.DB, batch: str = "",
-            base: Path | None = None) -> dict[str, Any]:
+            base: Path | None = None, origin: str | None = None) -> dict[str, Any]:
     """读回 AI 的产出，算出「会改哪些」，先不落库。
 
     返回 {batch, path, rows, changed, to_bad, to_ok, dropped, items}
     """
     if batch:
-        p = review_dir(base) / f"in_{batch}_out.jsonl"
+        extra = ""
+        try:
+            row = db.conn.execute(
+                "SELECT dir FROM ai_batches WHERE batch=?", (batch,)).fetchone()
+            if row is not None and row["dir"]:
+                extra = str(row["dir"])
+        except Exception:
+            extra = ""
+        dirs = _search_dirs(base, origin, extra)
+        p = dirs[0] / f"in_{batch}_out.jsonl"
+        for d in dirs:
+            cand = d / f"in_{batch}_out.jsonl"
+            if cand.exists():
+                p = cand
+                break
         cand = [(batch, p)]
     else:
-        cand = find_out_files(base)
+        cand = find_out_files(base, origin)
     if not cand:
         return {"batch": "", "path": "", "rows": 0, "changed": 0,
                 "to_bad": 0, "to_ok": 0, "dropped": 0, "items": []}
@@ -227,7 +306,13 @@ def collect(db: dbmod.DB, batch: str = "",
 
     # 只认这一批真的送出去过的 key，防止 AI 自己编 key
     sent: set[str] = set()
-    src = review_dir(base) / f"in_{batch}.jsonl"
+    src = p.with_name(f"in_{batch}.jsonl")
+    if not src.exists():
+        for d in _search_dirs(base, origin):
+            q = d / f"in_{batch}.jsonl"
+            if q.exists():
+                src = q
+                break
     if src.exists():
         with open(src, encoding="utf-8") as f:
             for line in f:
@@ -290,21 +375,26 @@ def ai_judge(db: dbmod.DB, client: Any, scope: str = "rest",
              soft_limit: int = 0, batch: str = "", include_suspect: bool | None = None,
              on_progress: Callable[[int, int], None] | None = None,
              base: Path | None = None, since: int = 0, until: int = 0,
-             kinds: Sequence[str] = (), label: str = "") -> dict[str, Any]:
+             kinds: Sequence[str] = (), label: str = "",
+             order: str = "newest", origin: str = ORIGIN_MANUAL) -> dict[str, Any]:
     """直接调 AI 判一遍并落库（不用人手搬文件）。
 
     用户名和正文一起送 —— 用户名本身就是一类违规证据。
     取数同样走 db.review_pool()：默认只送规则没命中的，scope=all 时全送；
     since / until / kinds 与生成分片用同一段范围。
+    origin=manual 写手动目录（数据页按钮），origin=auto 写自动目录（自动化）。
     """
+    o = origin_name(origin)
     rows = db.review_pool(scope=scope, soft_limit=soft_limit,
                           include_suspect=include_suspect,
-                          since=since, until=until, kinds=kinds)
-    batch = batch or new_batch_id()
+                          since=since, until=until, kinds=kinds,
+                          order=order)
+    d = origin_dir(base, o)
+    batch = batch or _unique_batch_id(d, o)
     if not rows:
-        return {"batch": batch, "rows": 0, "applied": 0, "locked": 0, "failed": 0}
+        return {"batch": batch, "rows": 0, "applied": 0, "locked": 0, "failed": 0,
+                "origin": o}
 
-    d = review_dir(base)
     src = d / f"in_{batch}.jsonl"
     with open(src, "w", encoding="utf-8", newline="\n") as f:
         for r in rows:
@@ -318,7 +408,7 @@ def ai_judge(db: dbmod.DB, client: Any, scope: str = "rest",
     _scope_txt = f"AI 复核：规则命中 {_soft} + 无命中 {len(rows) - _soft}"
     if label:
         _scope_txt = f"AI 复核：{label} · 规则命中 {_soft} + 无命中 {len(rows) - _soft}"
-    db.add_batch(batch, _scope_txt, len(rows), str(d))
+    db.add_batch(batch, _scope_txt, len(rows), str(d), origin=o)
 
     size = max(1, min(int(getattr(client, "batch_size", 30) or 30), 50))
     applied = locked = failed = 0
@@ -359,4 +449,4 @@ def ai_judge(db: dbmod.DB, client: Any, scope: str = "rest",
                     state="applied" if applied else "imported")
     return {"batch": batch, "rows": total, "applied": applied,
             "locked": locked, "failed": failed, "path": str(dst),
-            "keys": touched}
+            "keys": touched, "origin": o}

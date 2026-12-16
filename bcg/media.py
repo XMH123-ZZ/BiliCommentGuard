@@ -17,7 +17,7 @@ from typing import Any
 
 import requests
 
-from .store import app_dir
+from .store import app_dir, cache_dir as storage_cache_dir
 
 TOKEN = re.compile(r"\[[^\[\]]{1,24}\]")
 HEADERS = {
@@ -78,7 +78,7 @@ def emote_names(text: str, emots: dict[str, str]) -> list[str]:
 
 
 def emote_dir() -> Path:
-    return app_dir() / "emotes"
+    return storage_cache_dir() / "emotes"
 
 
 def cache_path(url: str) -> Path:
@@ -134,7 +134,7 @@ def is_renderable(path: Path | None) -> bool:
 # 评论配图（jpg / webp 居多，靠 Pillow 画成缩略图）
 # ----------------------------------------------------------------------
 def picture_dir() -> Path:
-    return app_dir() / "pictures"
+    return storage_cache_dir() / "pictures"
 
 
 def picture_path(url: str) -> Path:

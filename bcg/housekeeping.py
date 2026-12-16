@@ -15,7 +15,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from .store import app_dir
+from .store import cache_dir
 
 CACHE_DIRS = ("covers", "emotes", "pictures")
 AUDIT_GLOB = "audit_*.csv"
@@ -67,7 +67,7 @@ def cache_usage() -> dict[str, Any]:
     out: dict[str, Any] = {}
     total = 0
     for name in CACHE_DIRS:
-        path = app_dir() / name
+        path = cache_dir() / name
         size = dir_size(path)
         out[name] = {"files": count_files(path), "bytes": size}
         total += size
@@ -77,7 +77,7 @@ def cache_usage() -> dict[str, Any]:
 
 def audit_usage() -> dict[str, Any]:
     """审计 CSV 有几个、多大、最老的一份多久了。"""
-    folder = app_dir()
+    folder = cache_dir()
     files = sorted(folder.glob(AUDIT_GLOB))
     total = 0
     oldest = 0.0
@@ -117,7 +117,7 @@ def clean_cache(keep_days: float | None = None, now: float | None = None) -> dic
     removed = freed = failed = 0
     detail: dict[str, Any] = {}
     for name in CACHE_DIRS:
-        r, f, x = _clean_folder(app_dir() / name, keep_days, now)
+        r, f, x = _clean_folder(cache_dir() / name, keep_days, now)
         detail[name] = {"files": r, "bytes": f}
         removed += r
         freed += f
@@ -130,7 +130,7 @@ def clean_audit(keep_days: int, now: float | None = None) -> dict[str, Any]:
     now = time.time() if now is None else now
     if not keep_days or keep_days <= 0:
         return {"files": 0, "bytes": 0, "failed": 0}
-    folder = app_dir()
+    folder = cache_dir()
     removed = freed = failed = 0
     for path in sorted(folder.glob(AUDIT_GLOB)):
         if age_days(path, now) < keep_days:

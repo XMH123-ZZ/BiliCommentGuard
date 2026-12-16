@@ -24,9 +24,10 @@ from tkinter.scrolledtext import ScrolledText
 from typing import Any
 
 from .commentlist import CommentList  # noqa: E402
-from . import (__version__, accounts, agent, api, cover, daily, datapage,
-               db as dbmod, housekeeping, i18n, llm, login, media, qr, report,
-               theme, translate, verdict_io)
+from . import (__version__, accounts, agent, api, automation, autostart, cover,
+               daily, datapage, dataguide, db as dbmod, housekeeping, i18n, llm,
+               login, media, qr, report, storage, theme, translate, verdict_io)
+from . import store
 from .reportpage import ReportPage
 # 对话框走自己画的那套：系统 messagebox 是浅色的、按钮还是系统语言（英文界面里冒「确定」）
 from . import dialogs
@@ -105,6 +106,69 @@ def export_row_values(row: Row) -> list:
             row.content if is_dm else "",
             "|".join(row.hits), row.ai_verdict, row.ai_reason, tr(row.verdict),
             row.action, row.result, row.floor_text, row.ctime_text, row.ctime_raw]
+
+
+# 导出扫描结果时可选的排序列：key 稳定，label 与 CSV 表头一致（可复用现有翻译）
+EXPORT_SORT_FIELDS: list[tuple[str, str]] = [
+    ("account", "账号"), ("vtitle", "稿件标题"), ("pub", "发布"),
+    ("dm", "弹幕数"), ("reply", "评论数"), ("bvid", "BV号"),
+    ("oid", "oid"), ("rpid", "rpid"), ("uid", "UID"),
+    ("uname", "用户名"), ("content", "评论内容"), ("dcontent", "弹幕内容"),
+    ("hits", "命中规则"), ("ai_verdict", "AI判定"), ("ai_reason", "AI理由"),
+    ("verdict", "判定"), ("action", "动作"), ("result", "结果"),
+    ("floor", "楼层关系"), ("ctime", "ctime（本地时间）"),
+    ("ctime_raw", "ctime（原始）"),
+]
+# 结果表表头字段 → 导出排序字段
+ROW_TO_EXPORT_SORT = {
+    "acc": "account", "vtitle": "vtitle", "bvid": "bvid", "ctime": "ctime",
+    "uname": "uname", "content": "content", "verdict": "verdict",
+    "hits": "hits", "action": "action", "result": "result",
+    "floorrel": "floor", "rpid": "rpid",
+}
+
+
+def export_sort_value(row: Row, field: str):
+    """导出 CSV 某一列的排序键：数字列按数值、时间按时间戳、文本按拼音近似序。"""
+    if field == "pub":
+        return int(row.video_pub or 0)
+    if field == "dm":
+        return int(row.video_dm or 0)
+    if field == "reply":
+        return int(row.video_reply or 0)
+    if field == "oid":
+        return int(row.oid or 0)
+    if field == "rpid":
+        return int(row.dmid if row.kind == "danmaku" else (row.rpid or 0))
+    if field == "uid":
+        return int(row.uid or 0)
+    if field in ("ctime", "ctime_raw"):
+        return int(row.ctime or 0)
+    if field == "verdict":
+        return {"正常": 0, "不正常": 1}.get(row.verdict, 0)
+    if field == "account":
+        return sort_text(row.account_text)
+    if field == "vtitle":
+        return sort_text(row.video_title)
+    if field == "hits":
+        return sort_text("|".join(row.hits))
+    if field == "dcontent":
+        return sort_text(row.content if row.kind == "danmaku" else "")
+    if field == "content":
+        return sort_text(row.content if row.kind != "danmaku" else "")
+    if field == "floor":
+        return sort_text(row.floor_text)
+    return sort_text(getattr(row, field, ""))
+
+
+def sorted_export_rows(rows: list[Row], field: str = "",
+                       reverse: bool = False) -> list[Row]:
+    """按选定字段排序导出用行；field 为空则保持原顺序。"""
+    rows = list(rows)
+    if not field:
+        return rows
+    return sorted(rows, key=lambda r: export_sort_value(r, field),
+                  reverse=bool(reverse))
 
 
 def rule_from_editor(name: str, pattern: str, is_regex: bool, note: str,
@@ -641,6 +705,10 @@ class App(tk.Tk):
     def __init__(self) -> None:
         super().__init__()
         self.cfg = Config()
+        try:
+            dataguide.ensure_guide()   # 数据目录先看我说明：启动自动检查，误删会补回
+        except Exception:
+            pass
         # 语言要在建任何控件之前定下来：界面文案在 _build_ui 里就写死了
         i18n.set_language(self.cfg.get("ui.language", "auto"))
         self.title(trf("评论区管家 v{ver} · UP 主自用版", ver=__version__))
@@ -699,6 +767,15 @@ class App(tk.Tk):
         # 每天自动扫描的看门狗：启动两秒后开始，每 60 秒问一次「到点没」
         self._auto_busy: bool = False
         self._daily_id: str | None = None
+        self._daily_last_mark: str = ""
+        # Windows 计划任务（关闭软件后由系统到点拉起 --daily）
+        self._autostart_registered: bool | None = None
+        self._autostart_supported: bool | None = None
+        self._autostart_time: str = ""
+        self._autostart_error: str = ""
+        self._autostart_busy = False
+        self._housekeeping_id: str | None = None
+        self.after(800, self._autostart_bootstrap)
         self.after(2000, self._daily_tick)
         self.bind("<Map>", self._on_map_theme, add="+")
         self._del_progress: dict[str, Any] = {}
@@ -1402,10 +1479,10 @@ class App(tk.Tk):
         self.report_page.pack(fill="both", expand=True)
 
     def start_auto_scan(self, source: str = "定时") -> None:
-        """跑一次「自动扫描」：评论 UP 通道 + 最近弹幕通道，完事出日报。
+        """跑一次自动化周期：回采 → 删除 → 扫描/日报 → 分片（或内置 AI）。
 
-        真正的活全在 bcg.daily 里，这里只负责：别和正在跑的扫描打架、
-        起线程、把日志丢回主线程。
+        真正的活全在 bcg.automation 里，这里只负责：别和正在跑的扫描打架、
+        起线程、把日志丢回主线程。方法名沿用旧名，日报页「立即扫描」也走这里。
         """
         if self.job is not None:
             self.log(tr("有扫描正在跑，等它结束再自动扫"), "warning")
@@ -1416,8 +1493,8 @@ class App(tk.Tk):
         self._auto_busy = True
         danmaku = bool(self.cfg.get("scan.daily_danmaku", True))
         session = self.session if (self.session and self.me) else None
-        self.log(trf("自动扫描开始（{src}）：评论{plus}", src=tr(source),
-                     plus=tr(" + 弹幕") if danmaku else tr("")))
+        self.log(trf("自动化开始（{src}）：回采 → 删除 → 扫描/日报 → 分片/AI",
+                     src=tr(source)))
 
         def emit(event: dict[str, Any]) -> None:
             if event.get("type") == "log":
@@ -1425,23 +1502,159 @@ class App(tk.Tk):
 
         def work() -> None:
             try:
-                res = daily.scan_once(self.cfg, self.db, session=session,
-                                      danmaku=danmaku, emit=emit)
+                res = automation.run_auto(self.cfg, self.db, session=session,
+                                          emit=emit, danmaku=danmaku)
             except Exception as exc:                # noqa: BLE001
                 res = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
             self.queue.put({"type": "daily_done", "result": res})
 
-        self._spawn(work)
+        self._spawn(work, quiet=True)
+
+    def _autostart_bootstrap(self) -> None:
+        """启动时把已保存的「每天自动扫描」同步到 Windows 计划任务。
+
+        只在开关打开时主动安装/更新；关闭状态只查询、不删除，避免临时数据目录
+        或测试运行时误删真实计划任务。保存设置时才会按开关明确安装或移除。
+        """
+        if getattr(self, "lbl_autostart", None) is not None:
+            self._refresh_autostart_label(checking=True)
+        enabled = bool(self.cfg.get("scan.daily_enabled", False))
+        hhmm = str(self.cfg.get("scan.daily_time", "03:00"))
+
+        def work() -> None:
+            try:
+                if enabled:
+                    res = autostart.sync(True, hhmm)
+                else:
+                    res = autostart.status()
+            except Exception as exc:            # noqa: BLE001
+                res = {"ok": False, "supported": autostart.supported(),
+                       "registered": False,
+                       "error": f"{type(exc).__name__}: {exc}"}
+            self.queue.put({"type": "autostart_done", "result": res,
+                            "silent": True})
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _autostart_apply_result(self, res: dict[str, Any]) -> None:
+        """记下同步结果并刷新设置页上的计划任务状态。"""
+        self._autostart_busy = False
+        supported = res.get("supported")
+        if supported is None:
+            supported = autostart.supported()
+        self._autostart_supported = bool(supported)
+        if not self._autostart_supported:
+            self._autostart_registered = False
+            self._autostart_error = ""
+            self._autostart_time = ""
+            self._refresh_autostart_label()
+            return
+        if res.get("ok"):
+            self._autostart_registered = bool(res.get("registered"))
+            self._autostart_error = ""
+            if self._autostart_registered:
+                self._autostart_time = str(res.get("time") or "")
+            else:
+                self._autostart_time = ""
+        else:
+            self._autostart_error = str(res.get("error") or "同步失败")
+            if "registered" in res:
+                self._autostart_registered = bool(res.get("registered"))
+        self._refresh_autostart_label()
+
+    def _refresh_autostart_label(self, checking: bool = False) -> None:
+        lbl = getattr(self, "lbl_autostart", None)
+        if lbl is None:
+            return
+        C = theme.C
+        supported = getattr(self, "_autostart_supported", None)
+        registered = getattr(self, "_autostart_registered", None)
+        if checking and registered is None and supported is None:
+            lbl.config(text=tr("计划任务：正在检查…"), fg=C["text3"])
+            return
+        if supported is False:
+            lbl.config(text=tr("计划任务：仅 Windows 支持后台计划任务"), fg=C["text3"])
+            return
+        err = str(getattr(self, "_autostart_error", "") or "")
+        if err:
+            lbl.config(text=trf("计划任务同步失败：{e}", e=err[:60]), fg=C["bad"])
+            return
+        enabled = bool(self.cfg.get("scan.daily_enabled", False))
+        cur_time = str(self.cfg.get("scan.daily_time", "03:00"))
+        if registered:
+            shown = str(getattr(self, "_autostart_time", "") or cur_time)
+            lbl.config(text=trf("计划任务：已注册（每天 {t}，关闭软件也会运行）",
+                                t=shown), fg=C["ok"])
+        elif enabled:
+            lbl.config(text=tr("计划任务：未注册（保存设置或点「同步计划任务」）"),
+                       fg=C["bad"])
+        else:
+            lbl.config(text=tr("计划任务：未注册（启用并保存后自动创建）"),
+                       fg=C["text3"])
+
+    def sync_autostart(self) -> None:
+        """手动把当前设置同步到 Windows 计划任务。"""
+        hm = daily.parse_hhmm(self.var_daily_time.get())
+        if hm is None:
+            messagebox.showwarning(tr("提示"), tr("扫描时间格式不对，要 HH:MM（24 小时制）"))
+            return
+        if getattr(self, "_autostart_busy", False):
+            return
+        self._autostart_busy = True
+        enabled = bool(self.var_daily.get())
+        hhmm = "%02d:%02d" % hm
+        # 手动同步也把这几个自动化配置落盘，避免下次启动又按旧配置重注册/运行
+        try:
+            self.cfg.set("scan.daily_enabled", enabled)
+            self.cfg.set("scan.daily_time", hhmm)
+            self.cfg.set("scan.daily_danmaku", bool(self.var_daily_dm.get()))
+            self._save_auto_config()
+            self.cfg.save()
+        except Exception:
+            pass
+        self._refresh_autostart_label(checking=True)
+        self.lbl_autostart.config(text=tr("计划任务：正在同步…"), fg=theme.C["text3"])
+
+        def work() -> None:
+            try:
+                res = autostart.sync(enabled, hhmm)
+            except Exception as exc:            # noqa: BLE001
+                res = {"ok": False, "supported": autostart.supported(),
+                       "registered": False,
+                       "error": f"{type(exc).__name__}: {exc}"}
+            self.queue.put({"type": "autostart_done", "result": res,
+                            "silent": False, "manual": True})
+
+        threading.Thread(target=work, daemon=True).start()
 
     def _daily_tick(self) -> None:
         """每 60 秒看一眼：到点没、今天跑过没。"""
         try:
-            if bool(self.cfg.get("scan.daily_enabled", False)):
-                hhmm = str(self.cfg.get("scan.daily_time", "03:00"))
-                if daily.due(self.db, hhmm):
-                    self.start_auto_scan("定时")
-                if getattr(self, "lbl_daily", None) is not None:
-                    self._refresh_daily_label()
+            enabled = bool(self.cfg.get("scan.daily_enabled", False))
+            hhmm = str(self.cfg.get("scan.daily_time", "03:00"))
+            if enabled and daily.due(self.db, hhmm):
+                # Windows 计划任务已注册时由系统拉起无头 --daily，界面不再重复触发；
+                # 未注册 / 非 Windows 时才退回软件内置定时器。
+                if not self._autostart_registered:
+                    if not autostart.supported() or self._autostart_registered is False:
+                        self.start_auto_scan("定时")
+            self._refresh_daily_label()
+            self._refresh_autostart_label()
+            # 计划任务在软件开着时也可能独立跑完：检测到上次结果变化就刷新统计页
+            auto_last = automation.last_run(self.db) or {}
+            last = daily.last_run(self.db) or {}
+            mark = "|".join(
+                [str(auto_last.get(k, "")) for k in
+                 ("started", "finished", "ok", "comments", "danmaku", "error")]
+                + [str(last.get(k, "")) for k in
+                   ("started", "finished", "ok", "comments", "danmaku")])
+            if self._daily_last_mark and mark != self._daily_last_mark \
+                    and not self._auto_busy:
+                try:
+                    self.report_page.refresh()
+                except Exception:
+                    pass
+            self._daily_last_mark = mark
         except Exception:
             pass
         finally:
@@ -1456,6 +1669,7 @@ class App(tk.Tk):
             if hm is not None:
                 self.cfg.set("scan.daily_time", "%02d:%02d" % hm)
             self._refresh_daily_label()
+            self._refresh_autostart_label()
         except Exception:
             pass
 
@@ -1463,19 +1677,226 @@ class App(tk.Tk):
         lbl = getattr(self, "lbl_daily", None)
         if lbl is None:
             return
-        last = daily.last_run(self.db) or {}
+        auto_last = automation.last_run(self.db) or {}
+        last = auto_last or (daily.last_run(self.db) or {})
         if not last:
-            lbl.config(text=tr("自动扫描：还没跑过"), foreground=theme.C["text3"])
+            lbl.config(text=tr("自动化：还没跑过"), foreground=theme.C["text3"])
+            self._refresh_auto_mode()
+            self._refresh_auto_progress()
             return
         ok = bool(last.get("ok"))
-        text = trf("自动扫描：上次 {t} · {v} · 评论 {c} / 弹幕 {d}",
-                   t=last.get("started", "?"),
-                   v=tr("成功") if ok else tr("失败"),
-                   c=last.get("comments", 0), d=last.get("danmaku", 0))
+        if auto_last:
+            exp = auto_last.get("export") or {}
+            ai = auto_last.get("ai") or {}
+            col = auto_last.get("collect") or {}
+            dl = auto_last.get("delete") or {}
+            ai_n = ai.get("applied", exp.get("rows", 0)) if (ai or exp) else 0
+            del_n = dl.get("deleted", 0)
+            if dl.get("dry_run"):
+                del_txt = trf("演练 {n}", n=dl.get("would_delete", 0))
+            else:
+                del_txt = str(del_n)
+            text = trf(
+                "自动化：上次 {t} · {v} · 评论 {c} / 弹幕 {d} · 回采 {r} · AI/分片 {a} · 删除 {x}",
+                t=last.get("started", "?"),
+                v=tr("成功") if ok else tr("部分完成/失败"),
+                c=last.get("comments", 0), d=last.get("danmaku", 0),
+                r=col.get("applied", 0), a=ai_n, x=del_txt)
+        else:
+            text = trf("自动扫描：上次 {t} · {v} · 评论 {c} / 弹幕 {d}",
+                       t=last.get("started", "?"),
+                       v=tr("成功") if ok else tr("失败"),
+                       c=last.get("comments", 0), d=last.get("danmaku", 0))
         if not ok and last.get("error"):
             text += f"（{str(last['error'])[:60]}）"
         lbl.config(text=text,
                    foreground=theme.C["ok"] if ok else theme.C["bad"])
+        self._refresh_auto_mode()
+        self._refresh_auto_progress()
+
+    def _current_ai_tool(self) -> tuple[str, str]:
+        """当前设置页选中的 AI 复核工具（key, 显示名）。"""
+        label = ""
+        if hasattr(self, "var_ai_tool_label"):
+            try:
+                label = self.var_ai_tool_label.get()
+            except Exception:
+                label = ""
+        key = getattr(self, "_ai_tool_show", {}).get(label)
+        if key is None:
+            key = automation.ai_tool_key(self.cfg)
+        custom = ""
+        if hasattr(self, "var_ai_tool_name"):
+            try:
+                custom = self.var_ai_tool_name.get().strip()
+            except Exception:
+                custom = ""
+        if key == "custom":
+            name = custom or tr("其他 AI 工具")
+        else:
+            name = tr(self._ai_tool_labels.get(key, "豆包"))
+        return key, name
+
+    def _on_ai_tool_change(self, _event=None) -> None:
+        key, _name = self._current_ai_tool()
+        try:
+            self.cfg.set("auto.ai_tool", key)
+            self.cfg.set("auto.ai_tool_name", self.var_ai_tool_name.get().strip())
+        except Exception:
+            pass
+        self._refresh_ai_tool_ui()
+        self._refresh_auto_progress()
+
+    def _current_prompt_mode(self) -> tuple[str, str]:
+        label = ""
+        if hasattr(self, "var_prompt_mode_label"):
+            try:
+                label = self.var_prompt_mode_label.get()
+            except Exception:
+                label = ""
+        key = getattr(self, "_prompt_mode_show", {}).get(label)
+        if key is None:
+            key = automation.prompt_mode(self.cfg)
+        return key, tr(self._prompt_mode_labels.get(key, "全能版"))
+
+    def _on_prompt_mode_change(self, _event=None) -> None:
+        key, _name = self._current_prompt_mode()
+        try:
+            self.cfg.set("auto.prompt_mode", key)
+        except Exception:
+            pass
+        self._refresh_ai_tool_ui()
+
+    def _refresh_ai_tool_ui(self) -> None:
+        """按选中的 AI 工具和提示词版本刷新设置页上的标题、说明和复制按钮。"""
+        title_lbl = getattr(self, "lbl_ai_tool_title", None)
+        if title_lbl is None:
+            return
+        key, name = self._current_ai_tool()
+        mode_key, mode_name = self._current_prompt_mode()
+        if key == "doubao":
+            title_lbl.config(text=tr("豆包定时任务（AI 复核）"))
+            self.lbl_doubao.config(
+                text=tr("复制提示词，在豆包定时任务里选本机执行、时间设在扫描时间之后（如 04:00），"
+                        "粘贴保存即可。豆包写完复核结果后会自动调用 --auto-collect 回采并删除。"))
+            self.btn_ai_prompt.config(
+                text=trf("复制豆包提示词（{mode}）", mode=mode_name))
+        else:
+            title_lbl.config(text=trf("{tool}定时任务（AI 复核）", tool=name))
+            self.lbl_doubao.config(
+                text=trf("复制提示词，粘贴到 {tool} 的定时任务/自动执行工具里，时间设在扫描时间之后"
+                         "（如 04:00）。如果没有本机定时执行，也可以每次手动发给 {tool}。"
+                         "完成后会调用 --auto-collect 回采并删除。", tool=name))
+            self.btn_ai_prompt.config(
+                text=trf("复制 {tool} 提示词（{mode}）", tool=name, mode=mode_name))
+        mode_lbl = getattr(self, "lbl_prompt_mode", None)
+        if mode_lbl is not None:
+            mode_lbl.config(
+                text=trf("当前提示词：{mode}（在「任务提示词」里切换）", mode=mode_name))
+
+    def _refresh_auto_progress(self) -> None:
+        """刷新自动化断点：扫描/分片/AI 复核启动与成功/回采/删除。"""
+        labels = getattr(self, "_auto_step_labels", None)
+        if not labels or self.db is None:
+            return
+        try:
+            status = automation.pipeline_status(self.db, self.cfg)
+        except Exception as exc:                # noqa: BLE001
+            for lbl in labels.values():
+                try:
+                    lbl.config(text=f"读取自动化断点失败：{type(exc).__name__}: {exc}",
+                               fg=theme.C["bad"])
+                except Exception:
+                    pass
+            return
+        C = theme.C
+        words = {
+            "done": ("完成", C["ok"]),
+            "running": ("处理中", C["warn"]),
+            "wait": ("等待", C["warn"]),
+            "fail": ("失败", C["bad"]),
+            "warn": ("注意", C["warn"]),
+            "skip": ("跳过", C["text3"]),
+        }
+        _tool_key, tool_name = self._current_ai_tool()
+        titles = {"scan": tr("扫描 / 日报"), "export": tr("自动分片"),
+                  "doubao": trf("{tool}复核", tool=tool_name),
+                  "collect": tr("自动回采"), "delete": tr("自动删除")}
+        for step in status.get("steps") or []:
+            key = step.get("key")
+            lbl = labels.get(key)
+            if lbl is None:
+                continue
+            word, color = words.get(step.get("state"), ("—", C["text3"]))
+            line = f"{titles.get(key, key or '')} [{tr(word)}] {step.get('text') or ''}"
+            if step.get("time"):
+                line += f"（{step.get('time')}）"
+            try:
+                lbl.config(text=line, fg=color)
+            except Exception:
+                pass
+
+    def _refresh_auto_mode(self) -> None:
+        """把当前删除模式（演练 / 实际）写在自动化页，避免以为会自动真删。"""
+        lbl = getattr(self, "lbl_auto_mode", None)
+        if lbl is None:
+            return
+        try:
+            dry = bool(self.var_dry.get())
+        except Exception:
+            dry = bool(self.cfg.get("delete.dry_run", True))
+        if dry:
+            lbl.config(text=tr("当前删除设置：演练模式（自动删除只演练，不会真删）；"
+                               "要真删请到「删除」页关闭演练模式并保存。"),
+                       fg=theme.C["warn"])
+        else:
+            lbl.config(text=tr("当前删除设置：实际删除（到期会真实删除判定不正常的"
+                               "评论和弹幕，且不可恢复）。"),
+                       fg=theme.C["bad"])
+
+    def copy_doubao_prompt(self) -> None:
+        """复制当前 AI 复核工具、当前版本的任务提示词（含复核目录、规则、回采命令）。"""
+        self._on_ai_tool_change()
+        self._on_prompt_mode_change()
+        key, tool_name = self._current_ai_tool()
+        _mode_key, mode_name = self._current_prompt_mode()
+        try:
+            text = automation.doubao_prompt(cfg=self.cfg)
+        except Exception as exc:                    # noqa: BLE001
+            messagebox.showerror(tr("复制失败"), f"{type(exc).__name__}: {exc}")
+            return
+        try:
+            self.clipboard_clear()
+            self.clipboard_append(text)
+            self.update_idletasks()
+        except Exception as exc:                    # noqa: BLE001
+            messagebox.showerror(tr("复制失败"), str(exc))
+            return
+        if key == "doubao":
+            self.log(trf("豆包提示词（{mode}）已复制，请到豆包定时任务里选择本机执行并粘贴保存",
+                         mode=mode_name))
+            messagebox.showinfo(
+                tr("已复制"),
+                trf("豆包提示词已复制。\n\n在豆包定时任务里新建任务：\n"
+                    "· 标题：{t}\n"
+                    "· 执行环境：本机\n"
+                    "· 时间：比扫描时间晚 30–60 分钟（如 04:00）\n"
+                    "· 把刚复制的提示词粘贴到任务内容里即可。\n\n"
+                    "提示词里已带本机复核目录和 --auto-collect 命令。",
+                    t=automation.DOUBAO_TITLE))
+            return
+        self.log(trf("{tool}提示词已复制，请到 {tool} 里选择本机定时执行并粘贴保存",
+                     tool=tool_name))
+        messagebox.showinfo(
+            tr("已复制"),
+            trf("{tool}提示词已复制。\n\n在 {tool} 里新建定时任务/自动化：\n"
+                "· 标题：{t}\n"
+                "· 执行环境：本机\n"
+                "· 时间：比扫描时间晚 30–60 分钟（如 04:00）\n"
+                "· 粘贴刚复制的提示词并保存。\n\n"
+                "提示词里已带本机复核目录和 --auto-collect 命令。"
+                "没有本机定时执行功能时，也可以每次手动发给 {tool}。",
+                tool=tool_name, t=automation.DOUBAO_TITLE))
 
     def _refresh_ck_label(self) -> None:
         """工作台上那行断点摘要：几个断点、有几个断在半路、最近读到哪页。"""
@@ -2348,7 +2769,7 @@ class App(tk.Tk):
             except Exception as exc:
                 self.queue.put({"type": "error", "message": trf("拉取稿件失败：{e}", e=exc)})
 
-        self._spawn(work)
+        self._spawn(work, quiet=True)
 
     def _acc_name(self) -> str:
         """当前登录账号名；排行和导出要标清这个稿件是谁的。"""
@@ -2678,6 +3099,10 @@ class App(tk.Tk):
             )
             if not path:
                 return
+            if store.c_guard_enabled() and store.is_c_path(path):
+                messagebox.showerror(tr("提示"), tr("C 盘禁止写入任何数据，请选择其它盘存放。"),
+                                     parent=win)
+                return
             with open(path, "w", newline="", encoding="utf-8-sig") as fp:
                 writer = csv.writer(fp)
                 writer.writerow([i18n.trc(h) for h in CSV_RANK_HEAD])
@@ -2802,6 +3227,9 @@ class App(tk.Tk):
             filetypes=[("CSV", "*.csv")],
         )
         if not path:
+            return
+        if store.c_guard_enabled() and store.is_c_path(path):
+            messagebox.showerror(tr("提示"), tr("C 盘禁止写入任何数据，请选择其它盘存放。"))
             return
         with open(path, "w", newline="", encoding="utf-8-sig") as fp:
             writer = csv.writer(fp)
@@ -3355,10 +3783,92 @@ class App(tk.Tk):
         self.tv_rows.delete(*self.tv_rows.get_children())
         self._refresh_count()
 
+    def _ask_export_sort(self) -> tuple[str, bool] | None:
+        """导出前选排序字段与方向；返回 (字段, 是否降序)，取消返回 None。"""
+        labels = [tr("保持当前顺序")] + [
+            i18n.trc(label) for _key, label in EXPORT_SORT_FIELDS]
+        shown_to_key = {"": ""}
+        for (key, label), shown in zip(EXPORT_SORT_FIELDS, labels[1:]):
+            shown_to_key[shown] = key
+        cur_key = ""
+        cur_rev = True
+        if getattr(self, "row_sort", None):
+            cur_key = ROW_TO_EXPORT_SORT.get(self.row_sort[0], "")
+            cur_rev = bool(self.row_sort[1])
+        cur_label = tr("保持当前顺序")
+        for key, label in EXPORT_SORT_FIELDS:
+            if key == cur_key:
+                cur_label = i18n.trc(label)
+                break
+        C = theme.C
+        win = tk.Toplevel(self)
+        win.withdraw()
+        win.title(tr("导出排序"))
+        win.configure(bg=C["canvas"])
+        win.resizable(False, False)
+        try:
+            win.transient(self)
+        except Exception:
+            pass
+        body = tk.Frame(win, bg=C["canvas"])
+        body.pack(fill="both", expand=True, padx=14, pady=12)
+        var_field = tk.StringVar(value=cur_label)
+        var_dir = tk.StringVar(value=tr("降序") if cur_rev else tr("升序"))
+        tk.Label(body, text=tr("排序字段"), bg=C["canvas"], fg=C["text"],
+                 font=(self._font[0], 10)).grid(row=0, column=0, sticky="w", pady=6)
+        cb_field = ttk.Combobox(body, textvariable=var_field, values=labels,
+                                state="readonly", width=26)
+        cb_field.grid(row=0, column=1, sticky="ew", padx=(10, 0), pady=6)
+        tk.Label(body, text=tr("排序方向"), bg=C["canvas"], fg=C["text"],
+                 font=(self._font[0], 10)).grid(row=1, column=0, sticky="w", pady=6)
+        cb_dir = ttk.Combobox(body, textvariable=var_dir,
+                              values=[tr("降序"), tr("升序")],
+                              state="readonly", width=12)
+        cb_dir.grid(row=1, column=1, sticky="w", padx=(10, 0), pady=6)
+
+        def sync_dir(_event=None) -> None:
+            key = shown_to_key.get(var_field.get(), "")
+            cb_dir.config(state="readonly" if key else "disabled")
+
+        cb_field.bind("<<ComboboxSelected>>", sync_dir)
+        sync_dir()
+
+        def ok() -> None:
+            key = shown_to_key.get(var_field.get(), "")
+            result["value"] = (key, var_dir.get() == tr("降序"))
+            win.destroy()
+
+        result = {"value": None}
+        btns = tk.Frame(body, bg=C["canvas"])
+        btns.grid(row=2, column=0, columnspan=2, sticky="e", pady=(12, 0))
+        ttk.Button(btns, text=tr("确定"), command=ok).pack(side="left", padx=(0, 8))
+        ttk.Button(btns, text=tr("取消"), command=win.destroy).pack(side="left")
+        win.protocol("WM_DELETE_WINDOW", win.destroy)
+        win.update_idletasks()
+        try:
+            x = self.winfo_rootx() + max(0, (self.winfo_width() - win.winfo_reqwidth()) // 2)
+            y = self.winfo_rooty() + max(0, (self.winfo_height() - win.winfo_reqheight()) // 2)
+            win.geometry(f"+{x}+{y}")
+            theme.set_titlebar_dark(win, theme.is_dark(), True)
+        except Exception:
+            pass
+        win.deiconify()
+        try:
+            win.grab_set()
+        except Exception:
+            pass
+        win.wait_window()
+        return result["value"]
+
     def export_rows(self) -> None:
         if not self.rows:
             messagebox.showinfo(tr("提示"), tr("还没有结果可导出"))
             return
+        chosen = self._ask_export_sort()
+        if chosen is None:
+            return
+        sort_field, sort_rev = chosen
+        rows = sorted_export_rows(self.rows, sort_field, sort_rev)
         path = filedialog.asksaveasfilename(
             title=tr("导出扫描结果"), defaultextension=".csv",
             initialfile=f"scan_{datetime.now():%Y%m%d_%H%M}.csv",
@@ -3366,12 +3876,21 @@ class App(tk.Tk):
         )
         if not path:
             return
+        if store.c_guard_enabled() and store.is_c_path(path):
+            messagebox.showerror(tr("提示"), tr("C 盘禁止写入任何数据，请选择其它盘存放。"))
+            return
         with open(path, "w", newline="", encoding="utf-8-sig") as fp:
             writer = csv.writer(fp)
             writer.writerow([i18n.trc(h) for h in CSV_ROWS_HEAD])
-            for row in self.rows:
+            for row in rows:
                 writer.writerow(export_row_values(row))
-        self.log(trf('已导出 {v1}', v1=path))
+        if sort_field:
+            label = dict(EXPORT_SORT_FIELDS).get(sort_field, sort_field)
+            self.log(trf('已导出 {v1}（{v2} 条，按「{v3}」{v4}排序）',
+                         v1=path, v2=len(rows), v3=i18n.trc(label),
+                         v4=tr("降序") if sort_rev else tr("升序")))
+        else:
+            self.log(trf('已导出 {v1}（{v2} 条，保持原顺序）', v1=path, v2=len(rows)))
 
     # ------------------------------------------------------------ 导回判定
     def import_verdicts(self, path: str | None = None) -> None:
@@ -4139,33 +4658,47 @@ class App(tk.Tk):
     def _build_settings(self, parent: ttk.Frame) -> None:
         C = theme.C
         parent.configure(bg=C["canvas"])
-        grid = tk.Frame(parent, bg=C["canvas"])
-        grid.pack(fill="both", expand=True, padx=14, pady=(12, 8))
-        grid.columnconfigure(0, weight=1, uniform="set")
-        grid.columnconfigure(1, weight=1, uniform="set")
-        grid.rowconfigure(0, weight=1)
-        grid.rowconfigure(1, weight=1)
 
-        scan_card = theme.Card(grid, title=tr("扫描"))
-        scan_card.grid(row=0, column=0, sticky="nsew")
-        scan_box = scan_card.body
+        # 底部「保存」条先 pack(side="bottom") 占位：pack 先到先得，
+        # 不再像旧版那样排在卡片后面被窗口下缘裁掉。
+        bottom = tk.Frame(parent, bg=C["canvas"])
+        bottom.pack(side="bottom", fill="x", padx=14, pady=(0, 10))
+        tk.Frame(bottom, bg=C["line_soft"], height=1).pack(fill="x", pady=(0, 10))
+        bottom_row = tk.Frame(bottom, bg=C["canvas"])
+        bottom_row.pack(fill="x")
+        ttk.Button(bottom_row, text=tr("保存全部设置"), style="Primary.TButton",
+                   command=self.save_settings).pack(side="left")
+        tk.Label(bottom_row, text=tr("改完记得点保存；规则页的组合方式也一起存在这里"),
+                 bg=C["canvas"], fg=C["text3"], font=(self._font[0], 9)).pack(
+            side="left", padx=12)
 
+        main = tk.Frame(parent, bg=C["canvas"])
+        main.pack(fill="both", expand=True)
+
+        # ---------- 左侧分类栏：左栏选分类，右侧只显示这一类的选项 ----------
+        sidebar = tk.Frame(main, bg=C["head"], width=232)
+        sidebar.pack(side="left", fill="y")
+        sidebar.pack_propagate(False)
+        tk.Frame(main, bg=C["line"], width=1).pack(side="left", fill="y")
+
+        tk.Label(sidebar, text=tr("设置"), bg=C["head"], fg=C["text"],
+                 font=theme.F["h1"], anchor="w").pack(fill="x", padx=18, pady=(18, 12))
+
+        detail = tk.Frame(main, bg=C["canvas"])
+        detail.pack(side="left", fill="both", expand=True)
+        detail.grid_rowconfigure(0, weight=1)
+        detail.grid_columnconfigure(0, weight=1)
+
+        self._settings_pages: dict[str, tk.Frame] = {}
+        self._sidebar_rows: dict[str, tuple] = {}
+        self._settings_section = "scan"
+
+        # ---------- 变量先全部建好：切分类只是换显示，填的值不会丢 ----------
+        # 扫描
         self.var_page_size = tk.IntVar(value=int(self.cfg.get("scan.page_size", 20)))
         self.var_sub = tk.BooleanVar(value=bool(self.cfg.get("scan.include_sub", True)))
         self.var_delay = tk.DoubleVar(value=float(self.cfg.get("scan.delay_base", 0.6)))
         self.var_max_pages = tk.IntVar(value=int(self.cfg.get("scan.max_pages", 0)))
-
-        self._row(scan_box, 0, "每页评论数", ttk.Spinbox(scan_box, from_=10, to=50, increment=10,
-                                                       textvariable=self.var_page_size, width=10))
-        self._row(scan_box, 1, "每页间隔(秒)", ttk.Spinbox(scan_box, from_=0.2, to=10, increment=0.2,
-                                                        textvariable=self.var_delay, width=10))
-        self._row(scan_box, 2, "最多页数(0=不限)", ttk.Spinbox(scan_box, from_=0, to=500, increment=10,
-                                                          textvariable=self.var_max_pages, width=10))
-        ttk.Checkbutton(scan_box, text=tr("连楼中楼一起扫"), variable=self.var_sub,
-                        style="Card.TCheckbutton").grid(row=3, column=1, sticky="w", pady=6)
-        # 读取档位：工作台上随时能临时改，这里只决定「每次打开时的默认值」。
-        # 1.24.1 之前这里是个「增量扫描」勾选框，但扫描参数早就由工作台档位接管，
-        # 勾不勾结果都一样——等于一个假开关，删掉换成一个真的默认值。
         self._tier_show = [tr(t) for t in TIERS]
         try:
             _tier_cur = int(self.cfg.get("scan.default_tier", 0) or 0)
@@ -4174,95 +4707,39 @@ class App(tk.Tk):
         if not 0 <= _tier_cur < len(TIERS):
             _tier_cur = 0
         self.var_default_tier = tk.StringVar(value=self._tier_show[_tier_cur])
-        tier_combo = ttk.Combobox(scan_box, textvariable=self.var_default_tier,
-                                  values=self._tier_show, state="readonly",
-                                  width=theme.combo_width(18, *self._tier_show))
-        self._row(scan_box, 4, "默认读取档位", tier_combo)
-        # 说明单独占一行、跨列：英文比中文长一半，塞在档位右边会被切掉半句话
-        tk.Label(scan_box, bg=C["card"], fg=C["text3"], anchor="w", justify="left",
-                 wraplength=380, font=(self._font[0], 9),
-                 text=tr("工作台上随时能改；这里只决定每次打开时的默认值。"
-                         "「全量（从头读）」等于不用断点。")).grid(
-            row=5, column=1, columnspan=2, sticky="w", pady=(0, 4))
-
-        self._theme_labels = {"auto": "跟随系统", "light": "亮色", "dark": "深色"}
-        # 显示用译文，内部仍用中文键反查：英文界面下选完还得知道选的是哪个
-        self._theme_show = {k: tr(v) for k, v in self._theme_labels.items()}
-        self.var_theme_label = tk.StringVar(
-            value=self._theme_show.get(self._theme_mode(), tr("跟随系统")))
-        theme_combo = ttk.Combobox(scan_box, textvariable=self.var_theme_label,
-                                   values=list(self._theme_show.values()),
-                                   state="readonly", width=10)
-        theme_combo.bind("<<ComboboxSelected>>", self._on_theme_pick)
-        self._row(scan_box, 6, "外观", theme_combo)
-
-        # 界面语言：默认跟系统走，也可以固定中文或英文
-        self._lang_labels = {"auto": "跟随系统", "zh": "中文", "en": "English"}
-        self._lang_show = {k: tr(v) for k, v in self._lang_labels.items()}
-        cur_lang = str(self.cfg.get("ui.language", "auto")).lower()
-        cur_lang = cur_lang if cur_lang in self._lang_labels else "auto"
-        self.var_lang = tk.StringVar(value=self._lang_show[cur_lang])
-        lang_combo = ttk.Combobox(scan_box, textvariable=self.var_lang,
-                                  values=list(self._lang_show.values()),
-                                  state="readonly", width=14)
-        self._row(scan_box, 7, "界面语言", lang_combo)
-
-        # 自动翻译：把稿件标题 / 用户名 / 评论正文翻成界面语言，走上面那个 AI 接口
-        self.var_auto_tr = tk.BooleanVar(value=bool(self.cfg.get("ui.auto_translate", False)))
-        ttk.Checkbutton(scan_box, text=tr("自动翻译（稿件标题 / 用户名 / 评论内容）"),
-                        variable=self.var_auto_tr, style="Card.TCheckbutton").grid(
-            row=8, column=1, sticky="w", pady=(6, 0))
-        tk.Label(scan_box, bg=C["card"], fg=C["text3"], anchor="w", justify="left",
-                 wraplength=380, font=(self._font[0], 9),
-                 text=tr("翻成界面语言，走下面那个 AI 接口；译文会缓存，同样的文字只翻一次。"
-                         "接口没配好时这个开关不生效。")).grid(
-            row=9, column=1, columnspan=2, sticky="w", pady=(0, 4))
-
-        # 每天自动扫描：单独一条，横在两张卡片下面。
-        # 塞进「扫描」卡片会把卡片撑爆（它是固定高度，多的行直接被裁掉）。
+        # 每天自动扫描 / 自动化
         self.var_daily = tk.BooleanVar(value=bool(self.cfg.get("scan.daily_enabled", False)))
         self.var_daily_time = tk.StringVar(value=str(self.cfg.get("scan.daily_time", "03:00")))
         self.var_daily_dm = tk.BooleanVar(value=bool(self.cfg.get("scan.daily_danmaku", True)))
-        daily_strip = tk.Frame(parent, bg=C["card"])
-        daily_strip.pack(fill="x", padx=14, pady=(8, 0))
-        ttk.Checkbutton(daily_strip, text=tr("每天自动扫描"), variable=self.var_daily,
-                        style="Card.TCheckbutton").pack(side="left", padx=(10, 0), pady=6)
-        ttk.Entry(daily_strip, textvariable=self.var_daily_time,
-                  width=7).pack(side="left", padx=(8, 2))
-        tk.Label(daily_strip, text=tr("点"), bg=C["card"],
-                 fg=C["text2"]).pack(side="left")
-        ttk.Checkbutton(daily_strip, text=tr("连弹幕一起"), variable=self.var_daily_dm,
-                        style="Card.TCheckbutton").pack(side="left", padx=(12, 0))
-        self.lbl_daily = tk.Label(daily_strip, text="", bg=C["card"], fg=C["text3"],
-                                  anchor="e", justify="right",
-                                  font=(self._font[0], 9))
-        self.lbl_daily.pack(side="right", padx=(10, 10))
-        # 勾上就立刻生效，不用先点保存；写文件仍然要点保存（下次启动才记得住）
-        for _v in (self.var_daily, self.var_daily_time, self.var_daily_dm):
-            _v.trace_add("write", lambda *_: self._daily_cfg_sync())
-        self._refresh_daily_label()
-
-        del_card = theme.Card(grid, title=tr("删除"))
-        del_card.grid(row=1, column=0, sticky="nsew", pady=(10, 0))
-        del_box = del_card.body
+        self.var_auto_export = tk.BooleanVar(
+            value=bool(self.cfg.get("auto.export_enabled", True)))
+        self.var_auto_collect = tk.BooleanVar(
+            value=bool(self.cfg.get("auto.collect_enabled", True)))
+        self.var_auto_delete = tk.BooleanVar(
+            value=bool(self.cfg.get("auto.delete_enabled", True)))
+        self.var_auto_direct = tk.BooleanVar(
+            value=bool(self.cfg.get("auto.ai_direct", False)))
+        self._ai_tool_labels = dict(automation.AI_TOOLS)
+        self._ai_tool_show = {tr(v): k for k, v in self._ai_tool_labels.items()}
+        _cur_ai = automation.ai_tool_key(self.cfg)
+        self.var_ai_tool_label = tk.StringVar(
+            value=tr(self._ai_tool_labels[_cur_ai]))
+        self.var_ai_tool_name = tk.StringVar(
+            value=str(self.cfg.get("auto.ai_tool_name", "") or ""))
+        self._prompt_mode_labels = dict(automation.PROMPT_MODES)
+        self._prompt_mode_show = {
+            tr(v): k for k, v in self._prompt_mode_labels.items()}
+        _cur_pm = automation.prompt_mode(self.cfg)
+        self.var_prompt_mode_label = tk.StringVar(
+            value=tr(self._prompt_mode_labels[_cur_pm]))
+        self.var_auto_batch = tk.IntVar(
+            value=int(self.cfg.get("auto.batch_size", 200) or 200))
+        # 删除
         self.var_rate = tk.IntVar(value=int(self.cfg.get("delete.rate_per_minute", 10)))
         self.var_limit = tk.IntVar(value=int(self.cfg.get("delete.daily_limit", 100)))
         self.var_dry = tk.BooleanVar(value=bool(self.cfg.get("delete.dry_run", True)))
         self.var_skip_top = tk.BooleanVar(value=bool(self.cfg.get("delete.skip_top", True)))
-
-        self._row(del_box, 0, "每分钟删除数", ttk.Spinbox(del_box, from_=1, to=60,
-                                                    textvariable=self.var_rate, width=10))
-        self._row(del_box, 1, "每日删除上限", ttk.Spinbox(del_box, from_=1, to=2000,
-                                                    textvariable=self.var_limit, width=10))
-        ttk.Checkbutton(del_box, text=tr("默认演练模式（不实际删除）"), variable=self.var_dry,
-                        style="Card.TCheckbutton").grid(row=2, column=1, sticky="w", pady=6)
-        ttk.Checkbutton(del_box, text=tr("置顶不处理（置顶评论 / 受保护弹幕）"),
-                        variable=self.var_skip_top,
-                        style="Card.TCheckbutton").grid(row=3, column=1, sticky="w", pady=2)
-
-        llm_card = theme.Card(grid, title=tr("AI 复核"))
-        llm_card.grid(row=0, column=1, sticky="nsew", padx=(10, 0))
-        llm_box = llm_card.body
+        # AI 复核
         self.var_llm = tk.BooleanVar(value=bool(self.cfg.get("llm.enabled", False)))
         self.var_llm_key = tk.StringVar(value=self.cfg.get("llm.api_key", ""))
         self.var_llm_model = tk.StringVar(value=self.cfg.get("llm.model", "deepseek-chat"))
@@ -4272,79 +4749,514 @@ class App(tk.Tk):
         self._llm_show = {tr(k): v for k, v in self._llm_labels.items()}
         self.var_llm_provider_label = tk.StringVar(
             value=tr(llm.provider_label(self._llm_provider)))
-
-        ttk.Checkbutton(llm_box, text=tr("启用 AI 复核"), variable=self.var_llm,
-                        style="Card.TCheckbutton").grid(row=0, column=1, sticky="w", pady=(0, 6))
-        combo = ttk.Combobox(llm_box, textvariable=self.var_llm_provider_label,
-                             values=list(self._llm_show), state="readonly", width=28)
-        self._row(llm_box, 1, "接口类型", combo)
-        combo.bind("<<ComboboxSelected>>", self._on_provider_change)
-        self._row(llm_box, 2, "Base URL", ttk.Entry(llm_box, textvariable=self.var_llm_base, width=40))
-        self._row(llm_box, 3, "模型名", ttk.Entry(llm_box, textvariable=self.var_llm_model, width=28))
-        self._row(llm_box, 4, "API Key", ttk.Entry(llm_box, textvariable=self.var_llm_key,
-                                                   width=40, show="*"))
-
-        llm_bar = tk.Frame(llm_box, bg=C["card"])
-        llm_bar.grid(row=5, column=1, sticky="w", pady=(8, 2))
-        ttk.Button(llm_bar, text=tr("测试连接"), command=self.test_llm).pack(side="left")
-        self.lbl_llm_hint = tk.Label(llm_bar, text=llm.preset(self._llm_provider)["hint"],
-                                     bg=C["card"], fg=C["text3"], font=(self._font[0], 9),
-                                     justify="left", wraplength=240, anchor="w")
-        self.lbl_llm_hint.pack(side="left", padx=10)
-
-        house_card = theme.Card(grid, title=tr("缓存与垃圾清理"))
-        house_card.grid(row=1, column=1, sticky="nsew", padx=(10, 0), pady=(10, 0))
-        house_box = house_card.body
+        # 外观与语言
+        self._theme_labels = {"auto": "跟随系统", "light": "亮色", "dark": "深色"}
+        self._theme_show = {k: tr(v) for k, v in self._theme_labels.items()}
+        self.var_theme_label = tk.StringVar(
+            value=self._theme_show.get(self._theme_mode(), tr("跟随系统")))
+        self._lang_labels = {"auto": "跟随系统", "zh": "中文", "en": "English"}
+        self._lang_show = {k: tr(v) for k, v in self._lang_labels.items()}
+        cur_lang = str(self.cfg.get("ui.language", "auto")).lower()
+        cur_lang = cur_lang if cur_lang in self._lang_labels else "auto"
+        self.var_lang = tk.StringVar(value=self._lang_show[cur_lang])
+        self.var_auto_tr = tk.BooleanVar(value=bool(self.cfg.get("ui.auto_translate", False)))
+        # 缓存与垃圾清理
         self.var_keep_days = tk.IntVar(value=int(self.cfg.get("maintenance.cache_keep_days", 7)))
         self.var_audit_days = tk.IntVar(value=int(self.cfg.get("maintenance.audit_keep_days", 90)))
         self.var_auto_clean = tk.BooleanVar(value=bool(self.cfg.get("maintenance.auto_clean", True)))
         self.var_clean_audit = tk.BooleanVar(value=bool(self.cfg.get("maintenance.clean_audit", False)))
 
-        bar = tk.Frame(house_box, bg=C["card"])
-        bar.pack(fill="x")
-        # 摘要单独占一行、按钮另起一行：英文摘要比中文长一截，挤在一行会被卡片右缘裁掉
-        self.lbl_usage = tk.Label(bar, text=tr("正在统计占用…"), bg=C["card"],
-                                  fg=C["text2"], font=(self._font[0], 9), anchor="w",
-                                  justify="left")
-        self.lbl_usage.pack(fill="x")
-        btn_row = tk.Frame(house_box, bg=C["card"])
-        btn_row.pack(fill="x", pady=(4, 0))
-        ttk.Button(btn_row, text=tr("刷新占用"), command=self.refresh_usage).pack(side="right")
-        ttk.Button(btn_row, text=tr("清理旧审计"), command=self.clean_audit_now).pack(
-            side="right", padx=4)
-        ttk.Button(btn_row, text=tr("立即清理缓存"), command=self.clean_cache_now).pack(side="right")
+        # ---------- 页面与分组小工具 ----------
+        def _page(key: str, title: str) -> tk.Frame:
+            # 每个分类独立滚动：自动化这类配置项多的页，最小窗口下也能滚到全部内容
+            outer = tk.Frame(detail, bg=C["canvas"])
+            outer.grid(row=0, column=0, sticky="nsew")
+            self._settings_pages[key] = outer
+            head = tk.Frame(outer, bg=C["canvas"])
+            head.pack(fill="x", padx=30, pady=(22, 16))
+            tk.Label(head, text=tr(title), bg=C["canvas"], fg=C["text"],
+                     font=theme.F["h1"], anchor="w").pack(side="left")
+            wrap = tk.Frame(outer, bg=C["canvas"])
+            wrap.pack(fill="both", expand=True, padx=(30, 10), pady=(0, 10))
+            canvas = tk.Canvas(wrap, bg=C["canvas"], highlightthickness=0, bd=0)
+            sb = ttk.Scrollbar(wrap, orient="vertical", command=canvas.yview)
+            body = tk.Frame(canvas, bg=C["canvas"])
+            win = canvas.create_window((0, 0), window=body, anchor="nw")
+            canvas.configure(yscrollcommand=sb.set)
+            canvas.pack(side="left", fill="both", expand=True)
 
-        bar2 = tk.Frame(house_box, bg=C["card"])
-        bar2.pack(fill="x", pady=(10, 0))
-        ttk.Checkbutton(bar2, text=tr("定时自动清理（启动时 + 每小时）"),
-                        variable=self.var_auto_clean,
-                        style="Card.TCheckbutton").pack(side="left")
-        ttk.Spinbox(bar2, from_=1, to=365, width=5,
-                    textvariable=self.var_keep_days).pack(side="left", padx=(8, 2))
-        tk.Label(bar2, text=tr("天后清缓存"), bg=C["card"], fg=C["text2"]).pack(side="left")
-        bar3 = tk.Frame(house_box, bg=C["card"])
-        bar3.pack(fill="x", pady=(8, 0))
-        ttk.Checkbutton(bar3, text=tr("连旧审计一起清（保留"),
-                        variable=self.var_clean_audit,
-                        style="Card.TCheckbutton").pack(side="left")
-        ttk.Spinbox(bar3, from_=7, to=3650, increment=30, width=6,
-                    textvariable=self.var_audit_days).pack(side="left", padx=2)
-        tk.Label(bar3, text=tr("天）"), bg=C["card"], fg=C["text2"]).pack(side="left")
+            def _sync_scroll(_e=None) -> None:
+                canvas.configure(scrollregion=canvas.bbox("all"))
+                need = body.winfo_reqheight()
+                have = canvas.winfo_height()
+                if need > have + 2:
+                    if not sb.winfo_ismapped():
+                        sb.pack(side="right", fill="y", padx=(4, 0))
+                else:
+                    if sb.winfo_ismapped():
+                        sb.pack_forget()
+                    canvas.yview_moveto(0)
 
-        bottom = tk.Frame(parent, bg=C["canvas"])
-        bottom.pack(fill="x", padx=14, pady=(0, 10))
-        ttk.Button(bottom, text=tr("保存全部设置"), style="Primary.TButton",
-                   command=self.save_settings).pack(side="left")
-        tk.Label(bottom, text=tr("改完记得点保存；规则页的组合方式也一起存在这里"),
-                 bg=C["canvas"], fg=C["text3"], font=(self._font[0], 9)).pack(
-            side="left", padx=12)
+            def _on_canvas(e) -> None:
+                canvas.itemconfigure(win, width=max(100, e.width))
+                _sync_scroll()
+
+            def _wheel(e) -> None:
+                if body.winfo_reqheight() <= canvas.winfo_height() + 2:
+                    return
+                d = getattr(e, "delta", 0)
+                step = -1 if d > 0 else (1 if d < 0 else 0)
+                if getattr(e, "num", 0) == 4:
+                    step = -1
+                elif getattr(e, "num", 0) == 5:
+                    step = 1
+                if step:
+                    canvas.yview_scroll(step * 3, "units")
+
+            def _enter(_e=None) -> None:
+                canvas.bind_all("<MouseWheel>", _wheel)
+
+            def _leave(_e=None) -> None:
+                canvas.unbind_all("<MouseWheel>")
+
+            body.bind("<Configure>", _sync_scroll)
+            canvas.bind("<Configure>", _on_canvas)
+            outer.bind("<Enter>", _enter)
+            outer.bind("<Leave>", _leave)
+            return body
+
+        def _group(parent: tk.Frame, bottom: int = 16) -> tk.Frame:
+            g = tk.Frame(parent, bg=C["card"], highlightbackground=C["line"],
+                         highlightthickness=1, bd=0)
+            g.pack(fill="x", pady=(0, bottom))
+            return g
+
+        def _sep(parent: tk.Frame) -> None:
+            tk.Frame(parent, bg=C["line_soft"], height=1).pack(fill="x", padx=14)
+
+        def _setting(parent: tk.Frame, label: str, factory, first: bool = False,
+                     pady: int = 9) -> tk.Widget:
+            """一行设置：说明在左，控件靠右对齐。"""
+            if not first:
+                _sep(parent)
+            row = tk.Frame(parent, bg=C["card"])
+            row.pack(fill="x", padx=14, pady=pady)
+            row.grid_columnconfigure(0, weight=1)
+            tk.Label(row, text=tr(label), bg=C["card"], fg=C["text"],
+                     font=(self._font[0], 10), anchor="w").grid(
+                row=0, column=0, sticky="w")
+            widget = factory(row)
+            widget.grid(row=0, column=1, sticky="e")
+            return widget
+
+        def _block(parent: tk.Frame, factory, first: bool = False,
+                   pady=10) -> tk.Widget:
+            if not first:
+                _sep(parent)
+            row = tk.Frame(parent, bg=C["card"])
+            row.pack(fill="x", padx=14, pady=pady)
+            return factory(row)
+
+        def _note(parent: tk.Frame, text: str = "", top: int = 0,
+                  bottom: int = 16) -> tk.Label:
+            lbl = tk.Label(parent, text=text, bg=C["canvas"], fg=C["text3"],
+                           font=(self._font[0], 9), anchor="w", justify="left",
+                           wraplength=620)
+            lbl.pack(fill="x", pady=(top, bottom))
+            parent.bind("<Configure>",
+                        lambda e, l=lbl: l.configure(
+                            wraplength=max(240, e.width - 8)), add="+")
+            return lbl
+
+        def _toggle(var: tk.BooleanVar):
+            return lambda p: ttk.Checkbutton(p, text="", variable=var,
+                                             style="Card.TCheckbutton")
+
+        # ---------- 扫描 ----------
+        body = _page("scan", "扫描")
+        g = _group(body)
+        _setting(g, "每页评论数", lambda p: ttk.Spinbox(
+            p, from_=10, to=50, increment=10, textvariable=self.var_page_size, width=10),
+            first=True)
+        _setting(g, "每页间隔(秒)", lambda p: ttk.Spinbox(
+            p, from_=0.2, to=10, increment=0.2, textvariable=self.var_delay, width=10))
+        _setting(g, "最多页数(0=不限)", lambda p: ttk.Spinbox(
+            p, from_=0, to=500, increment=10, textvariable=self.var_max_pages, width=10))
+        _setting(g, "连楼中楼一起扫", _toggle(self.var_sub))
+        # 读取档位：工作台上随时能临时改，这里只决定「每次打开时的默认值」。
+        g2 = _group(body)
+        _setting(g2, "默认读取档位", lambda p: ttk.Combobox(
+            p, textvariable=self.var_default_tier, values=self._tier_show,
+            state="readonly", width=theme.combo_width(18, *self._tier_show)), first=True)
+        _note(body, tr("工作台上随时能改；这里只决定每次打开时的默认值。"
+                       "「全量（从头读）」等于不用断点。"), bottom=0)
+
+        # ---------- 自动化 ----------
+        body = _page("daily", "自动化")
+        g = _group(body)
+        _setting(g, "启用自动化", _toggle(self.var_daily), first=True)
+
+        def _time_widget(p):
+            box = tk.Frame(p, bg=C["card"])
+            ttk.Entry(box, textvariable=self.var_daily_time, width=7).pack(side="left")
+            tk.Label(box, text=tr("HH:MM（24 小时制）"), bg=C["card"], fg=C["text3"],
+                     font=(self._font[0], 9)).pack(side="left", padx=(8, 0))
+            return box
+
+        _setting(g, "扫描时间", _time_widget)
+        _setting(g, "连弹幕一起", _toggle(self.var_daily_dm))
+        _setting(g, "自动分片（生成 AI 复核批次）", _toggle(self.var_auto_export))
+        _setting(g, "每片条数", lambda p: ttk.Spinbox(
+            p, from_=20, to=2000, increment=50, textvariable=self.var_auto_batch,
+            width=8))
+        _setting(g, "自动回采（采纳 AI 结果）", _toggle(self.var_auto_collect))
+        _setting(g, "自动删除（判定不正常的行）", _toggle(self.var_auto_delete))
+        _tool_combo = _setting(g, "AI 复核工具", lambda p: ttk.Combobox(
+            p, textvariable=self.var_ai_tool_label,
+            values=list(self._ai_tool_show), state="readonly",
+            width=theme.combo_width(16, *self._ai_tool_show)))
+        _tool_combo.bind("<<ComboboxSelected>>", self._on_ai_tool_change)
+
+        def _ai_name_widget(p):
+            entry = ttk.Entry(p, textvariable=self.var_ai_tool_name, width=24)
+            entry.bind("<FocusOut>", self._on_ai_tool_change)
+            entry.bind("<Return>", self._on_ai_tool_change)
+            return entry
+
+        _setting(g, "自定义工具名称（选「其他 AI」时填写）", _ai_name_widget)
+        _prompt_combo = _setting(g, "任务提示词", lambda p: ttk.Combobox(
+            p, textvariable=self.var_prompt_mode_label,
+            values=list(self._prompt_mode_show), state="readonly",
+            width=theme.combo_width(16, *self._prompt_mode_show)))
+        _prompt_combo.bind("<<ComboboxSelected>>", self._on_prompt_mode_change)
+        _setting(g, "内置 AI 直接处理（不用外部 AI 工具）", _toggle(self.var_auto_direct))
+        _note(body, tr("自动处理按扫描先后从旧到新逐片跑完，"
+                       "扫到多少待复核就处理多少；每片条数只决定单片大小。"),
+              top=0, bottom=8)
+        self.lbl_daily = _note(body, "")
+
+        # 自动化断点：每一段跑没跑、豆包启动没有、成功没有
+        g_prog = _group(body)
+
+        def _progress_info(row):
+            box = tk.Frame(row, bg=C["card"])
+            tk.Label(box, text=tr("自动化断点（当前进度）"), bg=C["card"],
+                     fg=C["text"], font=(self._font[0], 10, "bold"),
+                     anchor="w").pack(anchor="w")
+            self._auto_step_labels = {}
+            for key, title in (("scan", "扫描 / 日报"), ("export", "自动分片"),
+                               ("doubao", "豆包复核"), ("collect", "自动回采"),
+                               ("delete", "自动删除")):
+                lbl = tk.Label(box, text=f"— {tr(title)}", bg=C["card"],
+                               fg=C["text3"], font=(self._font[0], 9),
+                               anchor="w", justify="left", wraplength=640)
+                lbl.pack(anchor="w", pady=(3 if key == "scan" else 1, 0))
+                self._auto_step_labels[key] = lbl
+            box.pack(fill="x")
+            return box
+
+        _block(g_prog, _progress_info, first=True, pady=10)
+
+        # 豆包定时任务：本机定时任务负责 AI 判定，写完 _out.jsonl 后调用 --auto-collect
+        g_doubao = _group(body)
+
+        def _doubao_info(row):
+            box = tk.Frame(row, bg=C["card"])
+            self.lbl_ai_tool_title = tk.Label(
+                box, text="", bg=C["card"], fg=C["text"],
+                font=(self._font[0], 10, "bold"), anchor="w")
+            self.lbl_ai_tool_title.pack(anchor="w")
+            self.lbl_doubao = tk.Label(
+                box,
+                text="",
+                bg=C["card"], fg=C["text3"], font=(self._font[0], 9), anchor="w",
+                justify="left", wraplength=620)
+            self.lbl_doubao.pack(anchor="w", pady=(3, 0))
+            self.lbl_prompt_mode = tk.Label(
+                box, text="", bg=C["card"], fg=C["text3"],
+                font=(self._font[0], 9), anchor="w", justify="left",
+                wraplength=620)
+            self.lbl_prompt_mode.pack(anchor="w", pady=(4, 0))
+            box.pack(fill="x")
+            return box
+
+        _block(g_doubao, _doubao_info, first=True, pady=10)
+
+        def _doubao_btn(row):
+            box = tk.Frame(row, bg=C["card"])
+            self.btn_ai_prompt = ttk.Button(
+                box, text="", command=self.copy_doubao_prompt)
+            self.btn_ai_prompt.pack(side="left")
+            box.pack(fill="x")
+            return box
+
+        _block(g_doubao, _doubao_btn, pady=(0, 10))
+        self._refresh_ai_tool_ui()
+
+        # Windows 计划任务：软件关闭后由系统到点启动 --auto，跑完整自动化周期后退出
+        g2 = _group(body)
+
+        def _autostart_info(row):
+            box = tk.Frame(row, bg=C["card"])
+            tk.Label(box, text=tr("Windows 后台自动化"), bg=C["card"],
+                     fg=C["text"], font=(self._font[0], 10, "bold"),
+                     anchor="w").pack(anchor="w")
+            self.lbl_autostart = tk.Label(
+                box, text=tr("计划任务：正在检查…"), bg=C["card"],
+                fg=C["text3"], font=(self._font[0], 9), anchor="w",
+                justify="left", wraplength=620)
+            self.lbl_autostart.pack(anchor="w", pady=(3, 0))
+            box.pack(fill="x")
+            return box
+
+        _block(g2, _autostart_info, first=True, pady=10)
+
+        def _autostart_btn(row):
+            box = tk.Frame(row, bg=C["card"])
+            ttk.Button(box, text=tr("同步计划任务"),
+                       command=self.sync_autostart).pack(side="left")
+            box.pack(fill="x")
+            return box
+
+        _block(g2, _autostart_btn, pady=(0, 10))
+        _note(body, tr("关闭软件后由 Windows 计划任务到点启动，跑完「回采→删除→扫描/日报→分片」"
+                       "后自动退出；电脑关机或睡眠错过时，开机/唤醒后补跑。无需管理员权限。"
+                       "自动删除遵守删除页的演练模式、白名单、置顶保护、限速和每日上限。"),
+              bottom=8)
+        self.lbl_auto_mode = tk.Label(body, text="", bg=C["canvas"],
+                                      fg=C["text3"], font=(self._font[0], 9),
+                                      anchor="w", justify="left", wraplength=620)
+        self.lbl_auto_mode.pack(fill="x", pady=(0, 8))
+        body.bind("<Configure>", lambda e: self.lbl_auto_mode.configure(
+            wraplength=max(240, e.width - 8)), add="+")
+
+        # ---------- 删除 ----------
+        body = _page("delete", "删除")
+        g = _group(body)
+        _setting(g, "每分钟删除数", lambda p: ttk.Spinbox(
+            p, from_=1, to=60, textvariable=self.var_rate, width=10), first=True)
+        _setting(g, "每日删除上限", lambda p: ttk.Spinbox(
+            p, from_=1, to=2000, textvariable=self.var_limit, width=10))
+        _setting(g, "默认演练模式（不实际删除）", _toggle(self.var_dry))
+        _setting(g, "置顶不处理（置顶评论 / 受保护弹幕）", _toggle(self.var_skip_top))
+
+        # ---------- AI 复核 ----------
+        body = _page("ai", "AI 复核")
+        g = _group(body)
+        _setting(g, "启用 AI 复核", _toggle(self.var_llm), first=True)
+        combo = _setting(g, "接口类型", lambda p: ttk.Combobox(
+            p, textvariable=self.var_llm_provider_label, values=list(self._llm_show),
+            state="readonly", width=28))
+        combo.bind("<<ComboboxSelected>>", self._on_provider_change)
+        _setting(g, "Base URL", lambda p: ttk.Entry(
+            p, textvariable=self.var_llm_base, width=40))
+        _setting(g, "模型名", lambda p: ttk.Entry(
+            p, textvariable=self.var_llm_model, width=28))
+        _setting(g, "API Key", lambda p: ttk.Entry(
+            p, textvariable=self.var_llm_key, width=40, show="*"))
+        act = tk.Frame(body, bg=C["canvas"])
+        act.pack(fill="x", pady=(0, 8))
+        ttk.Button(act, text=tr("测试连接"), command=self.test_llm).pack(side="left")
+        self.lbl_llm_hint = tk.Label(act, text=llm.preset(self._llm_provider)["hint"],
+                                     bg=C["canvas"], fg=C["text3"],
+                                     font=(self._font[0], 9), justify="left",
+                                     anchor="w", wraplength=620)
+        self.lbl_llm_hint.pack(side="left", padx=(12, 0))
+        body.bind("<Configure>", lambda e: self.lbl_llm_hint.configure(
+            wraplength=max(200, e.width - 110)), add="+")
+
+        # ---------- 外观与语言 ----------
+        body = _page("look", "外观与语言")
+        g = _group(body)
+        theme_combo = _setting(g, "外观", lambda p: ttk.Combobox(
+            p, textvariable=self.var_theme_label, values=list(self._theme_show.values()),
+            state="readonly", width=12), first=True)
+        theme_combo.bind("<<ComboboxSelected>>", self._on_theme_pick)
+        _setting(g, "界面语言", lambda p: ttk.Combobox(
+            p, textvariable=self.var_lang, values=list(self._lang_show.values()),
+            state="readonly", width=14))
+        g2 = _group(body)
+        _setting(g2, "自动翻译（稿件标题 / 用户名 / 评论内容）", _toggle(self.var_auto_tr),
+                 first=True)
+        _note(body, tr("翻成界面语言，走上面那个 AI 接口；译文会缓存，同样的文字只翻一次。"
+                       "接口没配好时这个开关不生效。"), bottom=0)
+
+        # ---------- 缓存与垃圾清理 ----------
+        body = _page("house", "缓存与垃圾清理")
+
+        # 位置：数据库 / 缓存垃圾各自可选目录并一键搬过去
+        g_loc = _group(body)
+
+        def _location_row(first: bool, title: str, label_attr: str, command) -> None:
+            if not first:
+                _sep(g_loc)
+            row = tk.Frame(g_loc, bg=C["card"])
+            row.pack(fill="x", padx=14, pady=6)
+            left = tk.Frame(row, bg=C["card"])
+            left.pack(side="left", fill="x", expand=True)
+            tk.Label(left, text=tr(title), bg=C["card"], fg=C["text"],
+                     font=(self._font[0], 10), anchor="w").pack(anchor="w")
+            lbl = tk.Label(left, text="", bg=C["card"], fg=C["text3"],
+                           font=(self._font[0], 9), anchor="w", justify="left",
+                           wraplength=520)
+            lbl.pack(anchor="w", pady=(2, 0))
+            setattr(self, label_attr, lbl)
+            ttk.Button(row, text=tr("选择位置并移动"), command=command).pack(
+                side="right", padx=(12, 0))
+            body.bind("<Configure>",
+                      lambda e, l=lbl: l.configure(
+                          wraplength=max(180, e.width - 210)), add="+")
+
+        _location_row(True, "数据库位置", "lbl_db_dir", self.choose_move_db)
+        _location_row(False, "缓存与垃圾位置", "lbl_cache_dir", self.choose_move_cache)
+
+        # 数据目录说明：让用户一眼知道哪些是核心文件、哪些能清
+        g_guide = _group(body)
+
+        def _guide_block(row):
+            box = tk.Frame(row, bg=C["card"])
+            tk.Label(box, text=tr("数据目录说明（哪些不能删）"), bg=C["card"],
+                     fg=C["text"], font=(self._font[0], 10, "bold"),
+                     anchor="w").pack(anchor="w")
+            self._guide_wrap_labels = []
+
+            def _line(badge: str, color: str, text: str) -> None:
+                line = tk.Frame(box, bg=C["card"])
+                line.pack(fill="x", pady=(6, 0))
+                tk.Label(line, text=tr(badge), bg=C["card"], fg=C[color],
+                         font=(self._font[0], 9, "bold"), width=17,
+                         anchor="w", justify="left").pack(side="left", anchor="n")
+                desc = tk.Label(line, text=tr(text), bg=C["card"], fg=C["text2"],
+                                font=(self._font[0], 9), anchor="w", justify="left",
+                                wraplength=560)
+                desc.pack(side="left", fill="x", expand=True)
+                self._guide_wrap_labels.append(desc)
+
+            _line("核心 · 勿删", "bad",
+                  "bcg.db（全部记录） · config.json（设置和登录 Cookie） · keywords.txt（自定义词库）")
+            _line("可清理 · 正在用的别删", "warn",
+                  "review（已回采的旧分片） · cli（上次运行结果） · reports（日报） · audit_*.csv（删除审计）")
+            _line("可删 · 自动重建", "ok",
+                  "covers / emotes / pictures（缓存） · bcg.db.bak-*（确认主库正常后的旧备份）")
+            self.lbl_guide_note = tk.Label(
+                box, text="", bg=C["card"], fg=C["text3"],
+                font=(self._font[0], 9), anchor="w", justify="left",
+                wraplength=660)
+            self.lbl_guide_note.pack(anchor="w", pady=(8, 0))
+            self._refresh_guide_note()
+            btns = tk.Frame(box, bg=C["card"])
+            btns.pack(fill="x", pady=(8, 0))
+            ttk.Button(btns, text=tr("打开数据目录"),
+                       command=self.open_data_dir).pack(side="left")
+            ttk.Button(btns, text=tr("重新生成说明文件"),
+                       command=self.regen_data_guide).pack(side="left", padx=(8, 0))
+            body.bind("<Configure>", lambda e: [
+                lbl.configure(wraplength=max(260, e.width - 230))
+                for lbl in self._guide_wrap_labels], add="+")
+            box.pack(fill="x")
+            return box
+
+        _block(g_guide, _guide_block, first=True, pady=10)
+
+        g = _group(body)
+
+        def _usage_block(row):
+            self.lbl_usage = tk.Label(row, text=tr("正在统计占用…"), bg=C["card"],
+                                      fg=C["text2"], font=(self._font[0], 9),
+                                      anchor="w", justify="left", wraplength=620)
+            self.lbl_usage.pack(fill="x")
+            return self.lbl_usage
+
+        _block(g, _usage_block, first=True, pady=10)
+
+        def _btn_block(row):
+            box = tk.Frame(row, bg=C["card"])
+            ttk.Button(box, text=tr("立即清理缓存"), command=self.clean_cache_now).pack(side="left")
+            ttk.Button(box, text=tr("清理旧审计"), command=self.clean_audit_now).pack(
+                side="left", padx=(8, 0))
+            ttk.Button(box, text=tr("刷新占用"), command=self.refresh_usage).pack(
+                side="left", padx=(8, 0))
+            box.pack(fill="x")
+            return box
+
+        _block(g, _btn_block, pady=(10, 12))
+        body.bind("<Configure>", lambda e: self.lbl_usage.configure(
+            wraplength=max(240, e.width - 8)), add="+")
+        g2 = _group(body)
+        _setting(g2, "定时自动清理（启动时 + 每小时）", _toggle(self.var_auto_clean), first=True)
+
+        def _keep_box(p):
+            box = tk.Frame(p, bg=C["card"])
+            ttk.Spinbox(box, from_=1, to=365, width=5,
+                        textvariable=self.var_keep_days).pack(side="left")
+            tk.Label(box, text=tr("天（超出的清掉）"), bg=C["card"], fg=C["text2"],
+                     font=(self._font[0], 10)).pack(side="left", padx=(6, 0))
+            return box
+
+        _setting(g2, "缓存保留天数", _keep_box)
+        _setting(g2, "连旧审计一起清", _toggle(self.var_clean_audit))
+
+        def _audit_box(p):
+            box = tk.Frame(p, bg=C["card"])
+            ttk.Spinbox(box, from_=7, to=3650, increment=30, width=6,
+                        textvariable=self.var_audit_days).pack(side="left")
+            tk.Label(box, text=tr("天（超出的清掉）"), bg=C["card"], fg=C["text2"],
+                     font=(self._font[0], 10)).pack(side="left", padx=(6, 0))
+            return box
+
+        _setting(g2, "审计保留天数", _audit_box)
+
+        # ---------- 左栏分类项与切换 ----------
+        sections = [
+            ("scan", "扫描", "brand"),
+            ("daily", "自动化", "blue"),
+            ("delete", "删除", "bad"),
+            ("ai", "AI 复核", "ok"),
+            ("look", "外观与语言", "warn"),
+            ("house", "缓存与垃圾清理", "text2"),
+        ]
+        for key, label, accent_key in sections:
+            row = tk.Frame(sidebar, bg=C["head"], cursor="hand2")
+            row.pack(fill="x", padx=10, pady=2)
+            dot = tk.Label(row, text="●", bg=C["head"], fg=C[accent_key],
+                           font=(self._font[0], 10))
+            dot.pack(side="left", padx=(10, 8), pady=9)
+            lbl = tk.Label(row, text=tr(label), bg=C["head"], fg=C["text"],
+                           font=(self._font[0], 10), anchor="w")
+            lbl.pack(side="left", fill="x", expand=True, pady=9)
+            self._sidebar_rows[key] = (row, dot, lbl, accent_key)
+            for w in (row, dot, lbl):
+                w.bind("<Button-1>", lambda _e, k=key: self._settings_select(k))
+
+        def _paint_sidebar() -> None:
+            c = theme.C
+            for k, (row, dot, lbl, accent_key) in self._sidebar_rows.items():
+                sel = k == self._settings_section
+                bg = c["brand"] if sel else c["head"]
+                row.configure(bg=bg)
+                dot.configure(bg=bg, fg="#FFFFFF" if sel else c[accent_key])
+                lbl.configure(bg=bg, fg="#FFFFFF" if sel else c["text"],
+                              font=(self._font[0], 10, "bold") if sel else (self._font[0], 10))
+
+        def _show_section(key: str) -> None:
+            if key not in self._settings_pages:
+                return
+            self._settings_section = key
+            self._settings_pages[key].tkraise()
+            _paint_sidebar()
+
+        self._settings_select = _show_section
+        _show_section("scan")
+
+        # 勾上就立刻生效，不用先点保存；写文件仍然要点保存（下次启动才记得住）
+        for _v in (self.var_daily, self.var_daily_time, self.var_daily_dm):
+            _v.trace_add("write", lambda *_: self._daily_cfg_sync())
+        self.var_dry.trace_add("write", lambda *_: self._refresh_auto_mode())
+        self._refresh_daily_label()
+        self._refresh_auto_mode()
+        self._refresh_autostart_label(checking=True)
+        self._refresh_storage_paths()
         self.after(300, self.refresh_usage)
-
-    def _row(self, parent: tk.Misc, row: int, label: str, widget: tk.Widget) -> None:
-        tk.Label(parent, text=label, bg=theme.C["card"], fg=theme.C["text2"],
-                 font=(self._font[0], 10), anchor="w").grid(
-            row=row, column=0, sticky="w", pady=5)
-        widget.grid(row=row, column=1, sticky="w", pady=5)
 
     def _on_provider_change(self, _event=None) -> None:
         """换接口类型：把 Base URL / 模型名换成这个预设的默认值。"""
@@ -4382,6 +5294,28 @@ class App(tk.Tk):
 
         threading.Thread(target=work, daemon=True).start()
 
+    def _save_auto_config(self) -> None:
+        """把自动化闭环的开关写入内存配置（调用方负责 cfg.save()）。"""
+        try:
+            batch = int(self.var_auto_batch.get())
+        except Exception:
+            batch = 200
+        batch = max(20, min(batch, 2000))
+        try:
+            self.var_auto_batch.set(batch)
+        except Exception:
+            pass
+        self.cfg.set("auto.export_enabled", bool(self.var_auto_export.get()))
+        self.cfg.set("auto.collect_enabled", bool(self.var_auto_collect.get()))
+        self.cfg.set("auto.delete_enabled", bool(self.var_auto_delete.get()))
+        self.cfg.set("auto.ai_direct", bool(self.var_auto_direct.get()))
+        _tool_key, _tool_name = self._current_ai_tool()
+        self.cfg.set("auto.ai_tool", _tool_key)
+        self.cfg.set("auto.ai_tool_name", self.var_ai_tool_name.get().strip())
+        _mode_key, _mode_name = self._current_prompt_mode()
+        self.cfg.set("auto.prompt_mode", _mode_key)
+        self.cfg.set("auto.batch_size", batch)
+
     def save_settings(self) -> None:
         self.cfg.set("scan.page_size", int(self.var_page_size.get()))
         self.cfg.set("scan.include_sub", bool(self.var_sub.get()))
@@ -4410,10 +5344,12 @@ class App(tk.Tk):
         # 每天自动扫描：时间不合法的退回默认，别存一个跑不起来的配置
         if daily.parse_hhmm(self.var_daily_time.get()) is None:
             self.var_daily_time.set("03:00")
+        daily_hm = daily.parse_hhmm(self.var_daily_time.get())
+        daily_hhmm = "%02d:%02d" % daily_hm
         self.cfg.set("scan.daily_enabled", bool(self.var_daily.get()))
-        self.cfg.set("scan.daily_time",
-                     "%02d:%02d" % daily.parse_hhmm(self.var_daily_time.get()))
+        self.cfg.set("scan.daily_time", daily_hhmm)
         self.cfg.set("scan.daily_danmaku", bool(self.var_daily_dm.get()))
+        self._save_auto_config()
         self.cfg.set("rules.logic", self.var_logic.get())
         self.cfg.set("rules.case_sensitive", bool(self.var_case.get()))
         shown_lang = self.var_lang.get()
@@ -4426,6 +5362,24 @@ class App(tk.Tk):
         self.cfg.set("ui.auto_translate", bool(self.var_auto_tr.get()))
         self.cfg.set("ui.show_cover", bool(self.var_cover.get()))
         self.cfg.save()
+        # 每天自动扫描开关同步到 Windows 计划任务：开着就注册/更新时间，关掉就移除
+        auto_warn = ""
+        try:
+            res = autostart.sync(bool(self.var_daily.get()), daily_hhmm)
+            self._autostart_apply_result(res)
+            if res.get("ok"):
+                if res.get("registered"):
+                    self.log(trf("Windows 计划任务已注册：每天 {t}", t=daily_hhmm))
+                else:
+                    self.log(tr("已移除 Windows 计划任务"))
+            elif res.get("supported") is not False:
+                auto_warn = str(res.get("error") or "同步失败")
+                self.log(trf("计划任务同步失败：{e}", e=auto_warn), "error")
+        except Exception as exc:                # noqa: BLE001
+            auto_warn = f"{type(exc).__name__}: {exc}"
+            self._autostart_error = auto_warn
+            self._refresh_autostart_label()
+            self.log(trf("计划任务同步失败：{e}", e=auto_warn), "error")
         # 默认档位改了就顺手同步到工作台，省得用户以为没生效
         try:
             if hasattr(self, "var_tier"):
@@ -4434,6 +5388,9 @@ class App(tk.Tk):
         except Exception:
             pass
         self._setup_translate()      # 开关改完立刻生效，不用等重启
+        self._refresh_ai_tool_ui()
+        self._refresh_daily_label()
+        self._refresh_auto_mode()
         if self.videos:
             self._render_videos()
         self.log(tr("设置已保存"))
@@ -4445,7 +5402,12 @@ class App(tk.Tk):
             if answer:
                 self._restart_app()
             return
-        messagebox.showinfo(tr("完成"), tr("设置已保存"))
+        if auto_warn:
+            messagebox.showwarning(
+                tr("完成"),
+                trf("设置已保存，但 Windows 计划任务同步失败：{e}", e=auto_warn))
+        else:
+            messagebox.showinfo(tr("完成"), tr("设置已保存"))
 
     def _restart_app(self) -> None:
         """重启自己。
@@ -4468,6 +5430,142 @@ class App(tk.Tk):
         self.destroy()
 
     # ---- 缓存与垃圾清理 ----
+    def _storage_busy(self) -> bool:
+        th = getattr(self, "thread", None)
+        return bool((th is not None and th.is_alive())
+                    or getattr(self, "job", None) is not None)
+
+    def _refresh_storage_paths(self) -> None:
+        """刷新设置页上「数据库位置 / 缓存与垃圾位置」两行。"""
+        lbl = getattr(self, "lbl_db_dir", None)
+        if lbl is not None:
+            try:
+                path = Path(self.db.path) if self.db is not None else store.db_dir() / store.DB_NAME
+            except Exception:
+                path = store.db_dir() / store.DB_NAME
+            try:
+                lbl.config(text=str(path))
+            except Exception:
+                pass
+        lbl2 = getattr(self, "lbl_cache_dir", None)
+        if lbl2 is not None:
+            try:
+                lbl2.config(text=str(store.cache_dir()))
+            except Exception:
+                pass
+        try:
+            dataguide.ensure_guide(force=True)
+        except Exception:
+            pass
+        self._refresh_guide_note()
+
+    def _refresh_guide_note(self) -> None:
+        """刷新「先看我」说明文件的位置与自动维护提示。"""
+        lbl = getattr(self, "lbl_guide_note", None)
+        if lbl is None:
+            return
+        try:
+            path = store.app_dir() / dataguide.GUIDE_NAME
+            lbl.config(text=trf(
+                "说明文件：{v1}（每次启动自动检查，误删会自动补回）", v1=str(path)))
+        except Exception:
+            pass
+
+    def regen_data_guide(self) -> None:
+        """手动重新生成数据目录说明文件。"""
+        path = dataguide.ensure_guide(force=True)
+        if path is None:
+            messagebox.showerror(tr("提示"), tr("生成失败：请检查数据目录是否可写"))
+            return
+        self._refresh_guide_note()
+        self.log(trf("说明文件已重新生成：{v1}", v1=path))
+
+    def choose_move_db(self) -> None:
+        """选一个文件夹，把数据库搬过去并立刻切到新位置。"""
+        if self.db is None:
+            messagebox.showerror(tr("移动失败"), tr("数据库没有打开"))
+            return
+        cur = Path(self.db.path).parent
+        dst = filedialog.askdirectory(parent=self, title=tr("选择数据库存放位置"),
+                                      initialdir=str(cur))
+        if not dst:
+            return
+        target = Path(dst)
+        try:
+            same = target.resolve() == cur.resolve()
+        except OSError:
+            same = False
+        if same:
+            messagebox.showinfo(tr("提示"), tr("数据库已经在这个位置了"))
+            return
+        if (target / store.DB_NAME).exists():
+            messagebox.showinfo(
+                tr("提示"), trf("目标位置已经有 {name}：\n{v1}", name=store.DB_NAME,
+                               v1=str(target)))
+            return
+        if self._storage_busy():
+            messagebox.showinfo(tr("提示"), tr("还有任务在跑，先停止再移动数据库"))
+            return
+        if not messagebox.askyesno(
+                tr("移动数据库"),
+                trf("把数据库从\n{v1}\n移动到\n{v2}？\n\n"
+                    "老文件会改名留底（bcg.db.bak-时间），移动后立即生效。",
+                    v1=str(cur), v2=str(target))):
+            return
+        try:
+            res = storage.move_database(self.db, target)
+        except Exception as exc:
+            messagebox.showerror(tr("移动失败"), str(exc))
+            return
+        self.log(trf("数据库已移动到：{v1}（旧库留底：{v2}）",
+                     v1=res["to"], v2=res["backup"]))
+        self._refresh_storage_paths()
+
+    def choose_move_cache(self) -> None:
+        """选一个文件夹，把封面/表情/配图/审计 CSV 搬过去。"""
+        cur = store.cache_dir()
+        dst = filedialog.askdirectory(parent=self, title=tr("选择缓存与垃圾存放位置"),
+                                      initialdir=str(cur))
+        if not dst:
+            return
+        target = Path(dst)
+        try:
+            same = target.resolve() == cur.resolve()
+        except OSError:
+            same = False
+        if same:
+            messagebox.showinfo(tr("提示"), tr("缓存与垃圾已经在这个位置了"))
+            return
+        if self._storage_busy():
+            messagebox.showinfo(tr("提示"), tr("还有任务在跑，先停止再移动缓存与垃圾"))
+            return
+        if not messagebox.askyesno(
+                tr("移动缓存与垃圾"),
+                trf("把缓存与垃圾（封面 / 表情 / 配图 / 审计 CSV）从\n{v1}\n移动到\n{v2}？\n\n"
+                    "移动后立即生效。", v1=str(cur), v2=str(target))):
+            return
+        try:
+            res = storage.move_cache(target)
+        except Exception as exc:
+            messagebox.showerror(tr("移动失败"), str(exc))
+            return
+        # 内存里记着的封面路径跟着换前缀，缩略图不用重新下载
+        try:
+            old_p = Path(res["from"]).resolve()
+            new_p = Path(res["to"]).resolve()
+            for bvid, path in list(getattr(self, "_cover_files", {}).items()):
+                try:
+                    rel = Path(path).resolve().relative_to(old_p)
+                    self._cover_files[bvid] = str(new_p / rel)
+                except Exception:
+                    pass
+        except Exception:
+            pass
+        self.log(trf("缓存与垃圾已移动到：{v1}（搬运 {v2} 个文件）",
+                     v1=res["to"], v2=res["files"]))
+        self._refresh_storage_paths()
+        self.refresh_usage()
+
     def refresh_usage(self) -> None:
         """算一下 data 目录现在被多少缓存和审计占着。"""
         if not hasattr(self, "lbl_usage"):
@@ -4510,7 +5608,7 @@ class App(tk.Tk):
         if not messagebox.askyesno(
                 tr("确认删除旧审计"),
                 trf("会删掉 {v1} 里超过 {v2} 天的 audit_*.csv。\n当前共有 {v3} 个审计文件。\n\n删除后无法恢复，继续吗？",
-                    v1=app_dir(), v2=days, v3=usage['files'])):
+                    v1=store.cache_dir(), v2=days, v3=usage['files'])):
             return
         result = housekeeping.clean_audit(days)
         self.log(trf('清理旧审计：删掉 {v1} 个，释放 {v2}', v1=result['files'], v2=housekeeping.human_size(result['bytes'])))
@@ -4858,9 +5956,14 @@ class App(tk.Tk):
     # ==================================================================
     # 任务控制
     # ==================================================================
-    def _spawn(self, target, *args) -> bool:
+    def _spawn(self, target, *args, quiet: bool = False) -> bool:
         if self.thread and self.thread.is_alive():
-            messagebox.showinfo(tr("提示"), tr("还有任务在跑，先点「停止扫描」或「停止删除」"))
+            msg = tr("还有任务在跑，先点「停止扫描」或「停止删除」")
+            if quiet:
+                # 扫描类操作不再弹窗挡路：写进日志就够
+                self.log(msg, "warning")
+            else:
+                messagebox.showinfo(tr("提示"), msg)
             return False
         self._task_label("")          # 清掉上一条任务留下的进度文字
         self.thread = threading.Thread(target=target, args=args, daemon=True)
@@ -5097,7 +6200,7 @@ class App(tk.Tk):
                 self.queue.put({"type": "error",
                                 "message": trf("扫描失败：{e}", e=exc)})
 
-        self._spawn(work)
+        self._spawn(work, quiet=True)
 
     def start_scan_scoped(self) -> None:
         """按当前 范围 / 档位 / 类型 直接扫一次（脚本和快捷键都走这里）。"""
@@ -5144,7 +6247,7 @@ class App(tk.Tk):
             except Exception as exc:
                 self.queue.put({"type": "error", "message": trf("扫描失败：{e}", e=exc)})
 
-        self._spawn(work)
+        self._spawn(work, quiet=True)
 
     def start_up_scan(self) -> None:
         """评论管理通道：一次拉全账号所有稿件的评论（含楼中楼）。
@@ -5184,7 +6287,7 @@ class App(tk.Tk):
             except Exception as exc:
                 self.queue.put({"type": "error", "message": trf("聚合拉取失败：{e}", e=exc)})
 
-        self._spawn(work)
+        self._spawn(work, quiet=True)
 
     def start_danmaku_scan(self) -> None:
         """弹幕管理通道：拉自己稿件下的弹幕。
@@ -5243,7 +6346,7 @@ class App(tk.Tk):
             except Exception as exc:
                 self.queue.put({"type": "error", "message": trf("弹幕拉取失败：{e}", e=exc)})
 
-        self._spawn(work)
+        self._spawn(work, quiet=True)
 
     def start_rotate_scan(self) -> None:
         """全部账号轮扫：按账号库顺序，一个号扫完再换下一个（并发必被限流）。"""
@@ -5354,7 +6457,7 @@ class App(tk.Tk):
             finally:
                 self._rotating = False
 
-        self._spawn(work)
+        self._spawn(work, quiet=True)
 
     def _sync_rule_config(self) -> None:
         self.cfg.set("maintenance.auto_clean", bool(self.var_auto_clean.get()))
@@ -5849,23 +6952,69 @@ class App(tk.Tk):
             self._fill_videos(msg["data"], msg.get("note", ""))
         elif kind == "rank":
             self._open_rank(msg["data"], msg.get("note", ""))
+        elif kind == "autostart_done":
+            res = msg.get("result") or {}
+            self._autostart_apply_result(res)
+            silent = bool(msg.get("silent"))
+            if res.get("ok"):
+                if res.get("registered"):
+                    if not silent:
+                        self.log(trf(
+                            "Windows 计划任务已注册：每天 {t}",
+                            t=res.get("time") or str(self.cfg.get("scan.daily_time", "03:00"))))
+                elif not silent:
+                    self.log(tr("已移除 Windows 计划任务"))
+            elif res.get("supported") is False:
+                if not silent:
+                    self.log(tr("仅 Windows 支持后台计划任务"), "warning")
+            else:
+                self.log(trf("计划任务同步失败：{e}",
+                             e=res.get("error") or "?"), "error")
         elif kind == "daily_done":
             res = msg.get("result") or {}
             self._auto_busy = False
             if res.get("ok"):
                 data = res.get("report") or {}
-                line = report.summary_line(data) if data else tr("自动扫描完成")
+                line = report.summary_line(data) if data else tr("自动化完成")
                 self.log(line)
                 self.lbl_status.config(text=line)
-            elif res.get("skipped"):
+                exp = res.get("export") or {}
+                if exp.get("batch"):
+                    _tool_key, _tool_name = self._current_ai_tool()
+                    tag = (trf("自动分片已生成：{b}（{n} 条），等{tool}处理",
+                               b=exp.get("batch"), n=exp.get("rows", 0),
+                               tool=_tool_name)
+                           if exp.get("rows") else tr("自动分片：没有待复核的行"))
+                    self.log(tag)
+                elif res.get("ai") and not res["ai"].get("error"):
+                    self.log(trf("内置 AI 已处理 {n} 条（采纳 {a} 条）",
+                                 n=res["ai"].get("rows", 0),
+                                 a=res["ai"].get("applied", 0)))
+            elif res.get("skipped") and not res.get("error"):
                 self.log(str(res["skipped"]), "warning")
             else:
-                self.log(trf("自动扫描失败：{e}", e=res.get("error") or "?"), "error")
+                err = res.get("error") or "?"
+                scan_res = res.get("scan") or {}
+                if scan_res.get("ok"):
+                    self.log(trf("自动化部分完成（有步骤失败）：{e}", e=err), "warning")
+                    data = scan_res.get("report") or {}
+                    if data:
+                        self.lbl_status.config(text=report.summary_line(data))
+                else:
+                    self.log(trf("自动扫描失败：{e}", e=err), "error")
             try:
                 self.report_page.refresh()
             except Exception:
                 pass
+            auto_last = automation.last_run(self.db) or {}
+            last = daily.last_run(self.db) or {}
+            self._daily_last_mark = "|".join(
+                [str(auto_last.get(k, "")) for k in
+                 ("started", "finished", "ok", "comments", "danmaku", "error")]
+                + [str(last.get(k, "")) for k in
+                   ("started", "finished", "ok", "comments", "danmaku")])
             self._refresh_daily_label()
+            self._refresh_auto_mode()
         elif kind == "done_scan":
             rows = msg["rows"]
             # 多账号轮扫时每号扫完就落库了，界面只留最近的若干行，
