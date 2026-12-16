@@ -1051,4 +1051,56 @@ EN.update({
     '守卫（必须同时命中）': 'Guard (must also match)',
     '排除（命中就作废）': 'Exclude (a match voids it)',
     '搜稿件标题 / BV': 'Search title / BV',
+    # 统计页（日 / 周 / 月）与每日自动扫描
+    '统计': 'Stats',
+    '周期': 'Period',
+    '日': 'Day',
+    '周': 'Week',
+    '月': 'Month',
+    '有新内容的稿件': 'Videos with new activity',
+    '新评论': 'New comments',
+    '评论人数': 'Commenters',
+    '新弹幕': 'New danmaku',
+    '弹幕人数': 'Danmaku users',
+    '立即扫描': 'Scan now',
+    '导出 Markdown': 'Export Markdown',
+    '这一段时间里没有新评论或新弹幕': 'No new comments or danmaku in this period',
+    '口径：按内容发布时间算（不是扫描时间）；周=自然周（周一到周日），月=自然月；'
+    '人数按 UID 去重，不含注销账号；评论和弹幕分开算。':
+        'Counted by publish time (not scan time). Week = Mon–Sun, month = calendar month. '
+        'People are deduplicated by UID, excluding deleted accounts. '
+        'Comments and danmaku are counted separately.',
+    '每天自动扫描': 'Scan daily',
+    '连弹幕一起': 'Include danmaku',
+    '点': 'at',
+    '自动扫描：还没跑过': 'Auto scan: not run yet',
+    '自动扫描：上次 {t} · {v} · 评论 {c} / 弹幕 {d}':
+        'Auto scan: last {t} · {v} · comments {c} / danmaku {d}',
+    '自动扫描：上次 {t}（{v}，评论 {c} 条 / 弹幕 {d} 条，用时 {s} 秒）{tail}':
+        'Auto scan: last {t} ({v}, comments {c} / danmaku {d}, {s}s){tail}',
+    '自动扫描开始（{src}）：评论{plus}': 'Auto scan started ({src}): comments{plus}',
+    '自动扫描完成': 'Auto scan finished',
+    '自动扫描失败：{e}': 'Auto scan failed: {e}',
+    '读取统计失败：{e}': 'Failed to read stats: {e}',
+    '导出失败：{e}': 'Export failed: {e}',
+    '已导出：{p}（同时写了同名 json）': 'Exported: {p} (json with the same name too)',
+    '有扫描正在跑，等它结束再自动扫': 'A scan is already running; waiting for it to finish',
+    '上一次自动扫描还没结束，跳过': 'Previous auto scan still running, skipped',
+    '‹ 上一期': '‹ Previous',
+    '下一期 ›': 'Next ›',
+    '回到本期': 'Back to current',
+    '正在看历史': 'Viewing history',
+    '跳到': 'Go to',
+    '看': 'View',
+    '日期格式不对：{d}（要 YYYY-MM-DD）': 'Bad date: {d} (use YYYY-MM-DD)',
+    '这次删除没起来：上一个任务还没退干净，先点停止再重试':
+        'Delete did not start: the previous task is still shutting down. Stop it and retry.',
+    '这次删除没起来：上一个任务线程还活着，先点「停止扫描 / 停止删除」再重试':
+        'Delete did not start: the previous task thread is still alive. '
+        'Click "Stop scan / Stop delete" and retry.',
+    '任务线程结束了却没回话，状态已复位（看日志）':
+        'Task thread ended without reporting back; status reset (see log)',
+    '任务线程结束了却没回话，状态已复位': 'Task thread ended without reporting back; status reset',
+    '界面处理一条消息时出错（不影响其它消息）：': 'Error while handling a message (other messages unaffected): ',
+    '消息轮询出错：': 'Message polling error: ',
 })

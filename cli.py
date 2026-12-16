@@ -26,9 +26,10 @@ from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from bcg import api, login, qr  # noqa: E402
+from bcg import api, homepick, login, qr  # noqa: E402
 from bcg.http import BiliError, Session, has_curl_cffi  # noqa: E402
-from bcg.store import Config, app_dir  # noqa: E402
+from bcg.store import (Config, app_dir, clear_pointer, describe_home,  # noqa: E402
+                       reset_home_cache, write_pointer)
 from bcg.worker import DeleteJob, Row, ScanJob  # noqa: E402
 
 CSV_HEADER = ["bv", "oid", "rpid", "uid", "uname", "content",
@@ -311,6 +312,66 @@ def cmd_scan(args) -> int:
     return 0
 
 
+def cmd_daily(args) -> int:
+    """每天自动扫一遍：评论 + 可选弹幕，写库并出当天日报。
+
+    计划任务里就跑这一条。退出码：0 成功（或本次被租约跳过）/ 2 失败。
+    """
+    from bcg import daily as daily_mod
+    from bcg.db import DB
+
+    cfg = Config()
+    db = DB()
+    res = daily_mod.scan_once(cfg, db, danmaku=not getattr(args, "no_danmaku", False),
+                              emit=printer)
+    print(f"上次结果：{res.get('started')} → {res.get('finished')}"
+          f"（{res.get('elapsed')} 秒）")
+    if res.get("skipped"):
+        print(res["skipped"])
+        return 0
+    if not res.get("ok"):
+        print(f"自动扫描失败：{res.get('error') or '未知错误'}")
+        return 2
+    print(f"评论 {res['comments']} 条，弹幕 {res['danmaku']} 条，已写库")
+    data = res.get("report") or {}
+    if data:
+        print(daily_mod.report.summary_line(data))
+        print(f"日报：{app_dir() / 'reports'}")
+    return 0
+
+
+def cmd_report(args) -> int:
+    """看某天 / 某周 / 某月的统计；--save 顺便把文件写到 data\\reports。"""
+    from datetime import date as _date
+
+    from bcg import report as report_mod
+    from bcg.db import DB
+
+    day = _date.today()
+    if getattr(args, "date", ""):
+        try:
+            day = _date.fromisoformat(str(args.date))
+        except ValueError:
+            print(f"日期格式不对：{args.date}（要 YYYY-MM-DD）")
+            return 2
+    period = str(getattr(args, "period", "day") or "day").lower()
+    if period not in report_mod.PERIODS:
+        print(f"周期只能是 day / week / month，收到的是：{period}")
+        return 2
+    db = DB()
+    if getattr(args, "save", False):
+        jp, mp, _r = report_mod.save(db, day, period)
+        print(f"已导出：{jp}\n        {mp}")
+    r = report_mod.collect(db, day, period)
+    print(report_mod.summary_line(r))
+    if r["videos_hit"]:
+        print("\n稿件\t评论\t评论人数\t弹幕\t弹幕人数")
+        for v in r["videos_hit"]:
+            print(f"{v['title'] or v['bvid']}（{v['bvid']}）\t{v['comments']}\t"
+                  f"{v['comment_people']}\t{v['danmaku']}\t{v['danmaku_people']}")
+    return 0
+
+
 def cmd_delete(args) -> int:
     cfg = Config()
     session = make_session(cfg)
@@ -396,7 +457,62 @@ def build_parser() -> argparse.ArgumentParser:
     pr.add_argument("--yes", action="store_true")
     pr.set_defaults(func=cmd_run, from_file=None)
 
+    ph = sub.add_parser("home", help="查看 / 指定数据目录（换盘、换设备用）")
+    ph.add_argument("--set", type=str, default="",
+                    help="把数据目录指到这个路径（写进程序目录的 bcg.home）")
+    ph.add_argument("--clear", action="store_true", help="删掉指针，回到默认定位")
+    ph.set_defaults(func=cmd_home)
+
+    pdl = sub.add_parser("daily", help="自动扫一遍（评论 + 弹幕）并出当天日报，给计划任务用")
+    pdl.add_argument("--no-danmaku", action="store_true", help="这次不拉弹幕")
+    pdl.set_defaults(func=cmd_daily)
+
+    prep = sub.add_parser("report", help="看某天/某周/某月的统计（今天默认）")
+    prep.add_argument("--date", type=str, default="", help="YYYY-MM-DD")
+    prep.add_argument("--period", type=str, default="day",
+                      choices=["day", "week", "month"], help="统计周期，默认 day")
+    prep.add_argument("--save", action="store_true", help="同时导出 json/md 到 data\\reports")
+    prep.set_defaults(func=cmd_report)
+
     return p
+
+
+def cmd_home(args) -> int:
+    """数据目录：看一眼现在用哪个，或者换一个。"""
+    if args.set:
+        try:
+            p = write_pointer(args.set)
+        except OSError as exc:
+            print(f"✗ 指针写不进去：{exc}")
+            return 2
+        reset_home_cache()
+        print(f"✓ 指针已写入 {p}")
+    if args.clear:
+        print("✓ 指针已删除" if clear_pointer() else "指针本来就不存在")
+        reset_home_cache()
+
+    info = describe_home()
+    why = {
+        "env": "环境变量 BCG_HOME",
+        "pointer": "程序目录里的 bcg.home 指针",
+        "portable": "程序目录里的 data/bcg.db（便携模式）",
+        "default": "默认用户目录",
+    }.get(info["source"], info["source"])
+    print(f"数据目录：{info['data']}")
+    print(f"来源    ：{why}")
+    print(f"数据库  ：{'有' if info['db_exists'] else '还没有（首次运行会建）'}  {info['db']}")
+    print(f"指针文件：{info['pointer']}")
+    others = [c for c in info["candidates"]
+              if c["has_db"] and c["data"] != info["data"]]
+    if others:
+        if info["db_exists"]:
+            print("\n这台机器上另外还有库：")
+        else:
+            print("\n⚠ 当前目录还没有库，但下面这些位置有（别急着用，先确认要哪一个）：")
+        for c in others:
+            print(f"  · {c['data']}  （{c['note']}）")
+        print("要换过去：python cli.py home --set <目录>")
+    return 0
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -405,6 +521,14 @@ def main(argv: list[str] | None = None) -> int:
     if not getattr(args, "func", None):
         parser.print_help()
         return 0
+    # 命令行是无人值守场景：发现冲突不自作主张建空库，直接用已有的那个
+    if args.cmd != "home":
+        try:
+            homepick.bootstrap(interactive=False)
+        except SystemExit:
+            raise
+        except Exception:
+            pass
     try:
         return int(args.func(args) or 0)
     except KeyboardInterrupt:

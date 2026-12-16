@@ -1,6 +1,17 @@
 """本地存储：配置、审计日志、增量断点。
 
-全部落在本地 json / csv，不上传任何数据。
+全部落在本地 json / csv / sqlite，不上传任何数据。
+
+数据目录怎么找（从上往下，第一个命中就用）：
+
+1. 环境变量 ``BCG_HOME``：排程脚本、多实例、单元测试都用它
+2. 程序目录下的 ``bcg.home`` 指针：一行文本，换盘符 / 换设备只改这一行
+3. 程序目录里已经有 ``data/bcg.db``：便携模式，整个文件夹拷走就能用
+4. 这台机器上次用过的目录：exe 被挪走时靠它找回老库，不静默新建空库
+5. ``%LOCALAPPDATA%\\BiliCommentGuard``：默认位置，不受程序目录影响
+
+第 4 条是「搬了 exe 数据也不能丢」的关键：程序目录变了，但机器级的上次位置
+还记着老库，启动时能发现「新位置没有库、旧位置有」，交给 homepick 去问用户。
 """
 
 from __future__ import annotations
@@ -10,29 +21,299 @@ import json
 import os
 import sys
 import threading
+import time
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-APP_DIR_NAME = "bili_comment_guard"
+APP_DIR_NAME = "bili_comment_guard"   # 老名字，留着给外部脚本认
+DATA_DIR_NAME = "data"
+DB_NAME = "bcg.db"
+POINTER_NAME = "bcg.home"             # 程序目录里的指针文件
+LAST_HOME_NAME = "last_home.txt"      # 机器级「上次用的目录」
+APP_ROOT_ENV = "BCG_APP_ROOT"         # 覆盖「程序目录」，便携部署和测试用
+NO_LAST_ENV = "BCG_NO_LAST_HOME"      # 置 1 就不写机器级记录（测试用）
+CONFIG_NAME = "config.json"
+
+_LOCK = threading.Lock()
+_resolved: tuple[Path, Path, str] | None = None
+_resolved_key: tuple[str, str] | None = None
+
+
+def _cache_key() -> tuple[str, str]:
+    """缓存键。环境变了必须重算 —— 测试、多实例、运行时切目录都靠这个。"""
+    return (os.environ.get("BCG_HOME", ""),
+            os.environ.get(APP_ROOT_ENV, ""))
+
+
+def program_root() -> Path:
+    """程序目录：打包后是 exe 所在地，源码运行是仓库根。"""
+    override = os.environ.get(APP_ROOT_ENV)
+    if override:
+        return Path(override).expanduser().resolve()
+    if getattr(sys, "frozen", False):
+        return Path(sys.executable).resolve().parent
+    return Path(__file__).resolve().parent.parent
+
+
+def default_root() -> Path:
+    """默认家目录：跟 Windows 账户走，exe 挪到哪都不影响。"""
+    if os.name == "nt":
+        base = os.environ.get("LOCALAPPDATA")
+        if base:
+            return Path(base) / "BiliCommentGuard"
+        return Path.home() / "AppData" / "Local" / "BiliCommentGuard"
+    base = os.environ.get("XDG_DATA_HOME")
+    return (Path(base) if base else Path.home() / ".local" / "share") / "BiliCommentGuard"
+
+
+def _split_home(base: Path | str) -> tuple[Path, Path]:
+    """家目录 -> (家目录, 数据目录)。
+
+    末尾一级就叫 data 时，认成数据目录本身（很多人习惯直接指到 data），
+    别再拼一层 data/data。
+    """
+    p = Path(base).expanduser()
+    if not p.is_absolute():
+        p = (program_root() / p)
+    p = Path(os.path.abspath(str(p)))
+    if p.name.lower() == DATA_DIR_NAME:
+        return p.parent, p
+    return p, p / DATA_DIR_NAME
+
+
+def pointer_path() -> Path:
+    return program_root() / POINTER_NAME
+
+
+def read_pointer() -> Path | None:
+    """读 bcg.home。不存在、读不出、或指向的目录已经没了，都返回 None。"""
+    p = pointer_path()
+    if not p.exists():
+        return None
+    try:
+        raw = p.read_text(encoding="utf-8-sig", errors="ignore")
+    except OSError:
+        return None
+    for line in raw.splitlines():
+        line = line.strip().strip('"')
+        if not line or line.startswith("#"):
+            continue
+        try:
+            home, _data = _split_home(line)
+        except (OSError, ValueError):
+            return None
+        return home if home.exists() else None
+    return None
+
+
+def write_pointer(home: Path | str) -> Path:
+    """把家目录写进程序目录的 bcg.home（绝对路径，换机器后改这一行）。"""
+    home_path, _data = _split_home(home)
+    p = pointer_path()
+    try:
+        home_path.mkdir(parents=True, exist_ok=True)   # 指过去之前先建好，别指向空气
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(str(home_path) + "\n", encoding="utf-8")
+    except OSError as exc:      # Program Files 这类不可写目录
+        raise OSError(f"写不了指针文件 {p}：{exc}") from exc
+    reset_home_cache()
+    return p
+
+
+def clear_pointer() -> bool:
+    p = pointer_path()
+    if not p.exists():
+        return False
+    try:
+        p.unlink()
+    except OSError:
+        return False
+    reset_home_cache()
+    return True
+
+
+def _last_home_path() -> Path:
+    return default_root().parent / LAST_HOME_NAME
+
+
+def read_last_home() -> Path | None:
+    p = _last_home_path()
+    if not p.exists():
+        return None
+    try:
+        line = p.read_text(encoding="utf-8-sig", errors="ignore").strip().strip('"')
+    except OSError:
+        return None
+    if not line:
+        return None
+    home, _data = _split_home(line)
+    return home if home.exists() else None
+
+
+def remember_home(home: Path) -> None:
+    """记下这台机器上次用的目录。测试和 BCG_HOME 模式不写，免得污染真实环境。"""
+    if os.environ.get(NO_LAST_ENV) == "1":
+        return
+    if os.environ.get("BCG_HOME"):
+        return
+    try:
+        p = _last_home_path()
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(str(home) + "\n", encoding="utf-8")
+    except OSError:
+        pass        # 记不住就算了，不能因为它启动失败
+
+
+def candidates() -> list[dict[str, Any]]:
+    """所有候选目录，按优先级排列，带「有没有库」。"""
+    out: list[dict[str, Any]] = []
+
+    def add(source: str, home: Path | None, note: str) -> None:
+        if home is None:
+            return
+        home, data = _split_home(home)
+        if any(c["home"] == home for c in out):
+            return
+        out.append({
+            "source": source,
+            "home": home,
+            "data": data,
+            "has_db": (data / DB_NAME).exists(),
+            "has_config": (data / CONFIG_NAME).exists(),
+            "note": note,
+        })
+
+    env = os.environ.get("BCG_HOME")
+    if env:
+        add("env", Path(env), "环境变量 BCG_HOME")
+    add("pointer", read_pointer(), "程序目录里的 bcg.home 指针")
+    root = program_root()
+    if (root / DATA_DIR_NAME / DB_NAME).exists():
+        add("portable", root, "程序目录里的 data/bcg.db（便携模式）")
+    add("last", read_last_home(), "这台机器上次用过的目录")
+    add("default", default_root(), "默认用户目录")
+    return out
+
+
+def resolve_home() -> tuple[Path, Path, str]:
+    """返回 (家目录, 数据目录, 来源)。结果缓存，但环境变量一变就重算。"""
+    global _resolved, _resolved_key
+    key = _cache_key()
+    if _resolved is not None and _resolved_key == key:
+        return _resolved
+    with _LOCK:
+        if _resolved is not None and _resolved_key == key:
+            return _resolved
+        env = os.environ.get("BCG_HOME")
+        if env:
+            home, data = _split_home(env)
+            src = "env"
+        else:
+            ptr = read_pointer()
+            if ptr is not None:
+                home, data = _split_home(ptr)
+                src = "pointer"
+            elif (program_root() / DATA_DIR_NAME / DB_NAME).exists():
+                home, data = _split_home(program_root())
+                src = "portable"
+            else:
+                home, data = _split_home(default_root())
+                src = "default"
+        _resolved = (home, data, src)
+        _resolved_key = key
+        return _resolved
+
+
+def reset_home_cache() -> None:
+    """改完 BCG_HOME / 指针之后调；环境变量本身变了会自动失效，调它更稳。"""
+    global _resolved, _resolved_key
+    with _LOCK:
+        _resolved = None
+        _resolved_key = None
 
 
 def app_dir() -> Path:
-    """数据目录。
+    """数据目录。四层定位的结果，进程内缓存。"""
+    _home, data, _src = resolve_home()
+    try:
+        data.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        raise OSError(
+            f"数据目录不可写：{data}\n"
+            f"换个位置（别放 C:\\Program Files），或在程序目录放一个 {POINTER_NAME} "
+            f"写上新路径。原始错误：{exc}") from exc
+    return data
 
-    - 源码运行：程序目录下的 data/
-    - 打包成 exe：exe 同级的 data/（拷走整个文件夹就能换机器）
-    - 环境变量 BCG_HOME 可强制指定
+
+def migrate_data(src_home: Path | str, dst_home: Path | str) -> dict[str, Any]:
+    """把老库搬到新位置：拷库 + 拷配置，老库改名留底，绝不直接删。
+
+    用 sqlite3 的 backup API 拷，不复制 .wal/.shm —— 那些是运行中的临时文件，
+    直接拷反而可能拼出一个坏库。拷完老库改名成 bcg.db.bak-时间戳。
     """
-    if os.environ.get("BCG_HOME"):
-        base = Path(os.environ["BCG_HOME"])
-    elif getattr(sys, "frozen", False):
-        base = Path(sys.executable).resolve().parent
-    else:
-        base = Path(__file__).resolve().parent.parent
-    target = base / "data"
-    target.mkdir(parents=True, exist_ok=True)
-    return target
+    import shutil
+    import sqlite3
+    from contextlib import closing
+
+    _src_home, src = _split_home(src_home)
+    _dst_home, dst = _split_home(dst_home)
+    src_db, dst_db = src / DB_NAME, dst / DB_NAME
+    if not src_db.exists():
+        raise FileNotFoundError(f"源目录没有数据库：{src_db}")
+    dst.mkdir(parents=True, exist_ok=True)
+
+    copied_bytes = src_db.stat().st_size
+    # closing 是必须的：with sqlite3.connect() 只提交事务，不关连接，
+    # Windows 下句柄还开着，后面改名 / 删目录会直接报「文件被占用」
+    with closing(sqlite3.connect(f"file:{src_db.as_posix()}?mode=ro", uri=True)) as s:
+        with closing(sqlite3.connect(dst_db)) as d:
+            s.backup(d)
+
+    stamp = time.strftime("%Y%m%d_%H%M%S")
+    backup = src_db.with_name(f"{DB_NAME}.bak-{stamp}")
+    try:
+        src_db.replace(backup)
+        for suffix in ("-wal", "-shm"):
+            side = src / f"{DB_NAME}{suffix}"
+            if side.exists():
+                side.unlink()
+    except OSError:
+        backup = Path("")
+
+    config_copied = False
+    src_cfg, dst_cfg = src / CONFIG_NAME, dst / CONFIG_NAME
+    if src_cfg.exists() and not dst_cfg.exists():
+        try:
+            shutil.copy2(src_cfg, dst_cfg)
+            config_copied = True
+        except OSError:
+            config_copied = False
+
+    return {
+        "src": str(src),
+        "dst": str(dst),
+        "bytes": copied_bytes,
+        "backup": str(backup) if backup else "",
+        "config_copied": config_copied,
+    }
+
+
+def describe_home() -> dict[str, Any]:
+    """给界面 / CLI 看的一份说明：现在用哪个、为什么、还有哪些候选。"""
+    home, data, src = resolve_home()
+    return {
+        "home": str(home),
+        "data": str(data),
+        "source": src,
+        "db": str(data / DB_NAME),
+        "db_exists": (data / DB_NAME).exists(),
+        "pointer": str(pointer_path()),
+        "candidates": [
+            {k: (str(v) if isinstance(v, Path) else v) for k, v in c.items()}
+            for c in candidates()
+        ],
+    }
 
 
 DEFAULT_CONFIG: dict[str, Any] = {
@@ -59,6 +340,9 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "include_sub": True,     # 是否连楼中楼一起扫
         "sub_page_size": 20,
         "incremental": True,     # 只扫断点之后的新评论；GUI 可临时全量重扫
+        "daily_enabled": False,  # 每天自动扫一遍（评论 + 可选弹幕），完事出日报
+        "daily_time": "03:00",   # 本地时间 HH:MM
+        "daily_danmaku": True,   # 自动扫描时连弹幕一起拉
     },
     "maintenance": {
         "auto_clean": True,        # 启动时 + 每小时清一次垃圾

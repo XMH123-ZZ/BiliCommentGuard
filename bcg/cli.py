@@ -191,7 +191,74 @@ _HELP = {
     "--review-apply [路径]": "把改好的 JSONL 写回 SQLite",
     "--review-undo": "撤销最近一批已采纳的 AI 判定",
     "--query \"SELECT ...\"": "只读 SQL，输出 JSON",
+    "home [--set 目录 | --clear]": "看/换数据目录（换盘、换设备、挪过 exe 时用）",
+    "daily": "自动扫一遍（评论 + 弹幕）写库并出当天日报，给计划任务用",
+    "report [--date YYYY-MM-DD] [--period day|week|month] [--save]":
+        "看某段统计：稿件数、新评论、新弹幕、人数（默认今天）",
 }
+
+
+def cmd_home(set_to: str = "", clear: bool = False) -> int:
+    """数据目录：现在用哪个、为什么、这台机器上还有哪些。"""
+    from . import store
+
+    wrote = ""
+    if set_to:
+        try:
+            wrote = str(store.write_pointer(set_to))
+        except OSError as exc:
+            return _out({"ok": False, "error": f"指针写不进去：{exc}"}, 2)
+        store.reset_home_cache()
+    cleared = False
+    if clear:
+        cleared = store.clear_pointer()
+        store.reset_home_cache()
+
+    info = store.describe_home()
+    info.update({"ok": True, "pointer_set": wrote, "pointer_cleared": cleared})
+    info["others"] = [c for c in info["candidates"]
+                      if c["has_db"] and c["data"] != info["data"]]
+    return _out(info)
+
+
+def cmd_daily() -> int:
+    """自动扫一遍并出当天日报（给计划任务用，输出 JSON）。"""
+    from . import daily
+    from .store import Config
+
+    res = daily.scan_once(Config(), DB(), emit=lambda _e: None)
+    code = 0 if (res.get("ok") or res.get("skipped")) else 2
+    payload = dict(res)
+    if payload.get("report"):
+        payload["report"] = {k: v for k, v in payload["report"].items()
+                             if k != "videos_hit"}
+    payload["ok"] = bool(res.get("ok"))
+    return _out(payload, code)
+
+
+def cmd_report(day_text: str = "", save: bool = False,
+               period: str = "day") -> int:
+    """看某天/某周/某月的统计（今天默认），输出 JSON。"""
+    from datetime import date as _date
+
+    from . import report
+
+    if period not in report.PERIODS:
+        return _out({"ok": False,
+                     "error": f"周期只能是 {'/'.join(report.PERIODS)}，收到：{period}"}, 2)
+    day = _date.today()
+    if day_text:
+        try:
+            day = _date.fromisoformat(day_text)
+        except ValueError:
+            return _out({"ok": False, "error": f"日期格式不对：{day_text}，要 YYYY-MM-DD"}, 2)
+    if save:
+        jp, mp, _r = report.save(DB(), day, period)
+    else:
+        jp = mp = None
+    data = report.collect(DB(), day, period)
+    data.update({"ok": True, "json": str(jp or ""), "md": str(mp or "")})
+    return _out(data)
 
 
 def main(argv: list[str]) -> int:
@@ -216,6 +283,38 @@ def main(argv: list[str]) -> int:
             return cmd_undo()
         if cmd == "--query":
             return cmd_query(" ".join(rest))
+        if cmd in ("home", "--home"):
+            set_to, clear = "", False
+            i = 0
+            while i < len(rest):
+                a = rest[i]
+                if a in ("--set", "-s") and i + 1 < len(rest):
+                    set_to = rest[i + 1]
+                    i += 2
+                    continue
+                if a == "--clear":
+                    clear = True
+                i += 1
+            return cmd_home(set_to, clear)
+        if cmd in ("daily", "--daily"):
+            return cmd_daily()
+        if cmd in ("report", "--report"):
+            day_text, save, period = "", False, "day"
+            i = 0
+            while i < len(rest):
+                a = rest[i]
+                if a in ("--date", "-d") and i + 1 < len(rest):
+                    day_text = rest[i + 1]
+                    i += 2
+                    continue
+                if a in ("--period", "-p") and i + 1 < len(rest):
+                    period = rest[i + 1]
+                    i += 2
+                    continue
+                if a == "--save":
+                    save = True
+                i += 1
+            return cmd_report(day_text, save, period)
     except Exception as exc:                       # noqa: BLE001
         return _out({"ok": False, "error": f"{type(exc).__name__}: {exc}"}, 2)
 

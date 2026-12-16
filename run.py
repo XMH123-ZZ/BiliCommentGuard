@@ -118,13 +118,60 @@ def _crash_log(exc: BaseException) -> None:
         pass
 
 
+def _attach_console() -> None:
+    """打包成 GUI 程序后没有控制台，sys.stdout 是 None——跑命令行会直接崩。
+
+    从 cmd / PowerShell 里启动时挂到父控制台，`--scan`、`home` 的输出才看得见。
+    双击启动没有父控制台，AttachConsole 失败，静静跳过即可。
+    """
+    if os.name != "nt" or not getattr(sys, "frozen", False):
+        return
+    if sys.stdout is not None and sys.stderr is not None:
+        return
+    try:
+        import ctypes
+        if not ctypes.windll.kernel32.AttachConsole(-1):
+            return
+        sys.stdout = open("CONOUT$", "w", encoding="utf-8", errors="replace", buffering=1)
+        sys.stderr = open("CONOUT$", "w", encoding="utf-8", errors="replace", buffering=1)
+        sys.stdin = open("CONIN$", "r", encoding="utf-8", errors="replace")
+    except Exception:
+        pass
+
+
+def _bootstrap_home(interactive: bool) -> None:
+    """开界面之前先定数据目录：新位置空的、旧位置有库时，别静默新建空库。"""
+    try:
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        from bcg import homepick
+        info = homepick.bootstrap(interactive=interactive)
+    except SystemExit:
+        raise
+    except BaseException as exc:      # noqa: BLE001
+        # 定位失败不该拦着人用软件：继续按默认路径走，崩了有 crash.log
+        try:
+            if sys.stdout is not None:
+                sys.stdout.write(f"[home] {type(exc).__name__}: {exc}\n")
+        except Exception:
+            pass
+        return
+    try:
+        if sys.stdout is not None and info.get("action") not in (None, "none"):
+            sys.stdout.write(f"[home] {info.get('action')} -> {info.get('home')}\n")
+    except Exception:
+        pass
+
+
 if __name__ == "__main__":
     if "--selftest" in sys.argv:
         raise SystemExit(_selftest())
 
     # 带 -- 的命令行：不开界面、不换 pythonw（换了就没输出），
     # 交给 bcg.cli 处理。对话式 Agent 就靠这一条接管复核，不用配 Key。
-    if len(sys.argv) > 1 and sys.argv[1].startswith("--"):
+    # home 是唯一一个不带 -- 的子命令，exe 上也得能敲（查/换数据目录）。
+    if len(sys.argv) > 1 and (sys.argv[1].startswith("--") or sys.argv[1] == "home"):
+        _attach_console()
+        _bootstrap_home(interactive=False)
         try:
             from bcg.cli import main as cli_main
         except BaseException as exc:      # noqa: BLE001
@@ -133,6 +180,7 @@ if __name__ == "__main__":
         raise SystemExit(cli_main(sys.argv))
 
     _relaunch_without_console()
+    _bootstrap_home(interactive=True)
 
     try:
         from bcg.gui import main

@@ -24,9 +24,10 @@ from tkinter.scrolledtext import ScrolledText
 from typing import Any
 
 from .commentlist import CommentList  # noqa: E402
-from . import (__version__, accounts, agent, api, cover, datapage, db as dbmod,
-               housekeeping, i18n, llm, login, media, qr, theme, translate,
-               verdict_io)
+from . import (__version__, accounts, agent, api, cover, daily, datapage,
+               db as dbmod, housekeeping, i18n, llm, login, media, qr, report,
+               theme, translate, verdict_io)
+from .reportpage import ReportPage
 # 对话框走自己画的那套：系统 messagebox 是浅色的、按钮还是系统语言（英文界面里冒「确定」）
 from . import dialogs
 from . import dialogs as messagebox
@@ -688,8 +689,17 @@ class App(tk.Tk):
         self.after(5000, self._housekeeping_tick)
         self.after(120, self._fit_window)
         self._poll_id = self.after(80, self._poll_queue)
+        self._poll_beat: float = time.time()
+        # 任务看门狗：线程已经结束却一直没回话时，把状态条复位（别永远停在「准备中」）
+        self._idle_checks: int = 0
+        self._watch_id: str | None = None
+        self.after(2000, self._watch_job)
         self._theme_id = self.after(4000, self._watch_theme)
         self.after(300, self._sync_titlebar)
+        # 每天自动扫描的看门狗：启动两秒后开始，每 60 秒问一次「到点没」
+        self._auto_busy: bool = False
+        self._daily_id: str | None = None
+        self.after(2000, self._daily_tick)
         self.bind("<Map>", self._on_map_theme, add="+")
         self._del_progress: dict[str, Any] = {}
         self.verdict_src: str = ""      # 判定被哪个文件覆盖过（空=按规则算）
@@ -1336,6 +1346,7 @@ class App(tk.Tk):
         self.tab_account = tk.Frame(host, bg=C["canvas"])
         self.tab_work = tk.Frame(host, bg=C["canvas"])
         self.tab_data = tk.Frame(host, bg=C["canvas"])
+        self.tab_report = tk.Frame(host, bg=C["canvas"])
         self.tab_rules = tk.Frame(host, bg=C["canvas"])
         self.tab_white = tk.Frame(host, bg=C["canvas"])
         self.tab_settings = tk.Frame(host, bg=C["canvas"])
@@ -1346,6 +1357,7 @@ class App(tk.Tk):
             (self.tab_account, "账号"),
             (self.tab_work, "稿件与工作台"),
             (self.tab_data, "数据"),
+            (self.tab_report, "统计"),
             (self.tab_rules, "规则"),
             (self.tab_white, "白名单"),
             (self.tab_settings, "设置"),
@@ -1357,6 +1369,7 @@ class App(tk.Tk):
         self._build_account(self.tab_account)
         self._build_work(self.tab_work)
         self._build_data(self.tab_data)
+        self._build_report(self.tab_report)
         self._build_rules(self.tab_rules)
         self._build_whitelist(self.tab_white)
         self._build_settings(self.tab_settings)
@@ -1373,8 +1386,96 @@ class App(tk.Tk):
             return
         if cur and cur == str(self.tab_data):
             self.refresh_data_page()
+        if cur and cur == str(self.tab_report):
+            try:
+                self.report_page.refresh()
+            except Exception:
+                pass
         if cur and cur == str(self.tab_work):
             self._refresh_ck_label()
+
+    # ---------------- 日报页 + 每天自动扫描 ----------------
+
+    def _build_report(self, parent: tk.Misc) -> None:
+        self.report_page = ReportPage(parent, self.db, self.cfg, host=self,
+                                      on_scan=lambda: self.start_auto_scan("手动"))
+        self.report_page.pack(fill="both", expand=True)
+
+    def start_auto_scan(self, source: str = "定时") -> None:
+        """跑一次「自动扫描」：评论 UP 通道 + 最近弹幕通道，完事出日报。
+
+        真正的活全在 bcg.daily 里，这里只负责：别和正在跑的扫描打架、
+        起线程、把日志丢回主线程。
+        """
+        if self.job is not None:
+            self.log(tr("有扫描正在跑，等它结束再自动扫"), "warning")
+            return
+        if getattr(self, "_auto_busy", False):
+            self.log(tr("上一次自动扫描还没结束，跳过"), "warning")
+            return
+        self._auto_busy = True
+        danmaku = bool(self.cfg.get("scan.daily_danmaku", True))
+        session = self.session if (self.session and self.me) else None
+        self.log(trf("自动扫描开始（{src}）：评论{plus}", src=tr(source),
+                     plus=tr(" + 弹幕") if danmaku else tr("")))
+
+        def emit(event: dict[str, Any]) -> None:
+            if event.get("type") == "log":
+                self.queue.put(event)
+
+        def work() -> None:
+            try:
+                res = daily.scan_once(self.cfg, self.db, session=session,
+                                      danmaku=danmaku, emit=emit)
+            except Exception as exc:                # noqa: BLE001
+                res = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+            self.queue.put({"type": "daily_done", "result": res})
+
+        self._spawn(work)
+
+    def _daily_tick(self) -> None:
+        """每 60 秒看一眼：到点没、今天跑过没。"""
+        try:
+            if bool(self.cfg.get("scan.daily_enabled", False)):
+                hhmm = str(self.cfg.get("scan.daily_time", "03:00"))
+                if daily.due(self.db, hhmm):
+                    self.start_auto_scan("定时")
+                if getattr(self, "lbl_daily", None) is not None:
+                    self._refresh_daily_label()
+        except Exception:
+            pass
+        finally:
+            self._daily_id = self.after(60_000, self._daily_tick)
+
+    def _daily_cfg_sync(self) -> None:
+        """把定时那几个控件同步进内存配置：勾上马上生效，不必先点保存。"""
+        try:
+            self.cfg.set("scan.daily_enabled", bool(self.var_daily.get()))
+            self.cfg.set("scan.daily_danmaku", bool(self.var_daily_dm.get()))
+            hm = daily.parse_hhmm(self.var_daily_time.get())
+            if hm is not None:
+                self.cfg.set("scan.daily_time", "%02d:%02d" % hm)
+            self._refresh_daily_label()
+        except Exception:
+            pass
+
+    def _refresh_daily_label(self) -> None:
+        lbl = getattr(self, "lbl_daily", None)
+        if lbl is None:
+            return
+        last = daily.last_run(self.db) or {}
+        if not last:
+            lbl.config(text=tr("自动扫描：还没跑过"), foreground=theme.C["text3"])
+            return
+        ok = bool(last.get("ok"))
+        text = trf("自动扫描：上次 {t} · {v} · 评论 {c} / 弹幕 {d}",
+                   t=last.get("started", "?"),
+                   v=tr("成功") if ok else tr("失败"),
+                   c=last.get("comments", 0), d=last.get("danmaku", 0))
+        if not ok and last.get("error"):
+            text += f"（{str(last['error'])[:60]}）"
+        lbl.config(text=text,
+                   foreground=theme.C["ok"] if ok else theme.C["bad"])
 
     def _refresh_ck_label(self) -> None:
         """工作台上那行断点摘要：几个断点、有几个断在半路、最近读到哪页。"""
@@ -4117,6 +4218,30 @@ class App(tk.Tk):
                          "接口没配好时这个开关不生效。")).grid(
             row=9, column=1, columnspan=2, sticky="w", pady=(0, 4))
 
+        # 每天自动扫描：单独一条，横在两张卡片下面。
+        # 塞进「扫描」卡片会把卡片撑爆（它是固定高度，多的行直接被裁掉）。
+        self.var_daily = tk.BooleanVar(value=bool(self.cfg.get("scan.daily_enabled", False)))
+        self.var_daily_time = tk.StringVar(value=str(self.cfg.get("scan.daily_time", "03:00")))
+        self.var_daily_dm = tk.BooleanVar(value=bool(self.cfg.get("scan.daily_danmaku", True)))
+        daily_strip = tk.Frame(parent, bg=C["card"])
+        daily_strip.pack(fill="x", padx=14, pady=(8, 0))
+        ttk.Checkbutton(daily_strip, text=tr("每天自动扫描"), variable=self.var_daily,
+                        style="Card.TCheckbutton").pack(side="left", padx=(10, 0), pady=6)
+        ttk.Entry(daily_strip, textvariable=self.var_daily_time,
+                  width=7).pack(side="left", padx=(8, 2))
+        tk.Label(daily_strip, text=tr("点"), bg=C["card"],
+                 fg=C["text2"]).pack(side="left")
+        ttk.Checkbutton(daily_strip, text=tr("连弹幕一起"), variable=self.var_daily_dm,
+                        style="Card.TCheckbutton").pack(side="left", padx=(12, 0))
+        self.lbl_daily = tk.Label(daily_strip, text="", bg=C["card"], fg=C["text3"],
+                                  anchor="e", justify="right",
+                                  font=(self._font[0], 9))
+        self.lbl_daily.pack(side="right", padx=(10, 10))
+        # 勾上就立刻生效，不用先点保存；写文件仍然要点保存（下次启动才记得住）
+        for _v in (self.var_daily, self.var_daily_time, self.var_daily_dm):
+            _v.trace_add("write", lambda *_: self._daily_cfg_sync())
+        self._refresh_daily_label()
+
         del_card = theme.Card(grid, title=tr("删除"))
         del_card.grid(row=1, column=0, sticky="nsew", pady=(10, 0))
         del_box = del_card.body
@@ -4282,6 +4407,13 @@ class App(tk.Tk):
         self.cfg.set("maintenance.cache_keep_days", int(self.var_keep_days.get()))
         self.cfg.set("maintenance.audit_keep_days", int(self.var_audit_days.get()))
         self.cfg.set("maintenance.clean_audit", bool(self.var_clean_audit.get()))
+        # 每天自动扫描：时间不合法的退回默认，别存一个跑不起来的配置
+        if daily.parse_hhmm(self.var_daily_time.get()) is None:
+            self.var_daily_time.set("03:00")
+        self.cfg.set("scan.daily_enabled", bool(self.var_daily.get()))
+        self.cfg.set("scan.daily_time",
+                     "%02d:%02d" % daily.parse_hhmm(self.var_daily_time.get()))
+        self.cfg.set("scan.daily_danmaku", bool(self.var_daily_dm.get()))
         self.cfg.set("rules.logic", self.var_logic.get())
         self.cfg.set("rules.case_sensitive", bool(self.var_case.get()))
         shown_lang = self.var_lang.get()
@@ -4726,13 +4858,54 @@ class App(tk.Tk):
     # ==================================================================
     # 任务控制
     # ==================================================================
-    def _spawn(self, target, *args) -> None:
+    def _spawn(self, target, *args) -> bool:
         if self.thread and self.thread.is_alive():
             messagebox.showinfo(tr("提示"), tr("还有任务在跑，先点「停止扫描」或「停止删除」"))
-            return
+            return False
         self._task_label("")          # 清掉上一条任务留下的进度文字
         self.thread = threading.Thread(target=target, args=args, daemon=True)
         self.thread.start()
+        return True
+
+    def _watch_job(self) -> None:
+        """兜底看门狗：线程没了、队列也空了，还挂着 job，就把状态条复位。
+
+        正常情况下 done_delete / stopped / error 会自己收尾，这里是防「永远停在
+        『删除准备中…』」那种假死：状态条骗人比报错更难受。
+        """
+        try:
+            # 轮询链断了（比如某个回调抛异常把 after 链断了）：重新挂上，
+            # 否则界面看着还在，其实一条消息都不再处理 —— 表现就是状态条永远不动。
+            if time.time() - float(getattr(self, "_poll_beat", 0) or 0) > 3:
+                try:
+                    if getattr(self, "_poll_id", None):
+                        self.after_cancel(self._poll_id)
+                except Exception:               # noqa: BLE001
+                    pass
+                self._poll_beat = time.time()
+                self._poll_id = self.after(50, self._poll_queue)
+            if self.job is None:
+                self._idle_checks = 0
+            elif (self.thread and self.thread.is_alive()) or not self.queue.empty():
+                self._idle_checks = 0
+            else:
+                self._idle_checks += 1
+                if self._idle_checks >= 5:      # 约 10 秒都没动静
+                    self._idle_checks = 0
+                    self.job = None
+                    self._show_stop(None)
+                    self.bar.configure(value=0, maximum=1)
+                    self.lbl_dot.config(fg=theme.C["warn"])
+                    self.lbl_status.config(
+                        text=tr("任务线程结束了却没回话，状态已复位（看日志）"))
+                    self.log(tr("任务线程结束了却没回话，状态已复位"), "warning")
+        except Exception:                       # noqa: BLE001
+            pass
+        finally:
+            try:
+                self._watch_id = self.after(2000, self._watch_job)
+            except Exception:                   # noqa: BLE001
+                self._watch_id = None
 
     def _on_tier_change(self) -> None:
         """只有「自定义区间」才让人填日期，其它档位置灰。"""
@@ -5252,7 +5425,6 @@ class App(tk.Tk):
         mid = int(self.me["mid"])
         job = DeleteJob(self.session, self.cfg, self.queue.put,
                         whitelist=self.current_whitelist())
-        self.job = job
         self._del_rows = list(rows)       # 删完要把结果回写数据库（留档）
         self._show_stop("delete")
         self._del_progress = {}
@@ -5275,7 +5447,20 @@ class App(tk.Tk):
             except Exception as exc:
                 self.queue.put({"type": "error", "message": trf("删除失败：{e}", e=exc)})
 
-        self._spawn(work)
+        if not self._spawn(work):
+            # 线程没起来（上一个任务还没退）：别把「删除准备中…」挂在状态条上骗人
+            self.job = None
+            self._del_rows = []
+            self.bar.configure(value=0, maximum=1)
+            self.lbl_dot.config(fg=theme.C["warn"])
+            self.lbl_status.config(
+                text=tr("这次删除没起来：上一个任务还没退干净，先点停止再重试"))
+            self.log(tr("这次删除没起来：上一个任务线程还活着，先点「停止扫描 / 停止删除」再重试"),
+                     "warning")
+            self._show_stop(None)
+            return
+
+        self.job = job
 
     def delete_selected_rows(self) -> None:
         checked = self._checked_rows()
@@ -5454,14 +5639,26 @@ class App(tk.Tk):
     # ==================================================================
     def _poll_queue(self) -> None:
         # 一帧最多消化 60 条：一次吞几百条会让主线程长时间不响应，表现为拖不动滚动条
+        self._poll_beat = time.time()
         handled = 0
         try:
             while handled < 60:
                 msg = self.queue.get_nowait()
-                self._handle(msg)
                 handled += 1
+                try:
+                    self._handle(msg)
+                except Exception:               # noqa: BLE001
+                    # 单条消息处理炸了不能让整条轮询停掉，否则界面永远定格
+                    import traceback
+
+                    self.log(tr("界面处理一条消息时出错（不影响其它消息）：")
+                             + traceback.format_exc(limit=2), "error")
         except queue.Empty:
             pass
+        except Exception:                       # noqa: BLE001
+            import traceback
+
+            self.log(tr("消息轮询出错：") + traceback.format_exc(limit=2), "error")
         delay = 15 if not self.queue.empty() else 60
         self._poll_id = self.after(delay, self._poll_queue)
 
@@ -5476,6 +5673,16 @@ class App(tk.Tk):
         try:
             if getattr(self, "_clean_timer", None):
                 self.after_cancel(self._clean_timer)
+        except Exception:
+            pass
+        try:
+            if getattr(self, "_daily_id", None):
+                self.after_cancel(self._daily_id)
+        except Exception:
+            pass
+        try:
+            if getattr(self, "_watch_id", None):
+                self.after_cancel(self._watch_id)
         except Exception:
             pass
         panel = getattr(self, "_qr_panel", None)
@@ -5642,6 +5849,23 @@ class App(tk.Tk):
             self._fill_videos(msg["data"], msg.get("note", ""))
         elif kind == "rank":
             self._open_rank(msg["data"], msg.get("note", ""))
+        elif kind == "daily_done":
+            res = msg.get("result") or {}
+            self._auto_busy = False
+            if res.get("ok"):
+                data = res.get("report") or {}
+                line = report.summary_line(data) if data else tr("自动扫描完成")
+                self.log(line)
+                self.lbl_status.config(text=line)
+            elif res.get("skipped"):
+                self.log(str(res["skipped"]), "warning")
+            else:
+                self.log(trf("自动扫描失败：{e}", e=res.get("error") or "?"), "error")
+            try:
+                self.report_page.refresh()
+            except Exception:
+                pass
+            self._refresh_daily_label()
         elif kind == "done_scan":
             rows = msg["rows"]
             # 多账号轮扫时每号扫完就落库了，界面只留最近的若干行，

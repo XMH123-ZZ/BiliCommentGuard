@@ -353,41 +353,42 @@ class DataPage(tk.Frame):
     # ---------------- 复核（AI 闭环）----------------
 
     def _build_review(self) -> None:
-        """一条复核栏：导出 → 交给 AI → 回收 → 采纳 / 撤销。"""
+        """复核栏：左边「送审 + 范围」，右边动作按钮三列两排。"""
         C = theme.C
-        # 两行放：左边「导出 → 回收 → 看差异」是一串动作；
-        # 右边「采纳 / 自动复核 / 撤销 / 清空」是另一组。挤一行英文会互相压字。
+        # 一整条：左块是范围选择，右块是 3 列 × 2 排按钮。
+        # 按钮宽度统一取六个里最宽的那个 —— 宽度不一致就对不齐，
+        # 中文对齐了切英文也会参差。
         bar = tk.Frame(self, bg=C["canvas"])
-        bar.pack(fill="x", padx=14, pady=(0, 8))
+        bar.pack(fill="x", padx=14, pady=(0, 6))
 
-        tk.Label(bar, text=tr("送审"), bg=C["card"], fg=C["text2"],
+        left = tk.Frame(bar, bg=C["canvas"])
+        left.pack(side="left", anchor="n", padx=(0, 14))
+        tk.Label(left, text=tr("送审"), bg=C["card"], fg=C["text2"],
                  font=theme.F["base"]).pack(side="left", padx=(0, 6))
         self.var_scope = tk.StringVar(value=tr(SCOPES[0][0]))
-        cb = ttk.Combobox(bar, textvariable=self.var_scope,
+        cb = ttk.Combobox(left, textvariable=self.var_scope,
                           width=theme.combo_width(22, *[tr(s[0]) for s in SCOPES]),
                           values=[tr(s[0]) for s in SCOPES], state="readonly")
-        cb.pack(side="left", padx=(0, 8))
+        cb.pack(side="left")
         cb.bind("<<ComboboxSelected>>", lambda e: self._refresh_review_label())
 
-        ttk.Button(bar, text=tr("生成分片"), width=theme.button_width(bar, tr("生成分片"), 10),
-                   command=self._on_export).pack(side="left")
-        ttk.Button(bar, text=tr("回收并采纳"), width=theme.button_width(bar, tr("回收并采纳"), 11),
-                   command=self._on_collect).pack(side="left", padx=(6, 0))
-        ttk.Button(bar, text=tr("看差异"), width=theme.button_width(bar, tr("看差异"), 9),
-                   command=self._on_diff).pack(side="left", padx=(6, 0))
-
-        bar2 = tk.Frame(self, bg=C["canvas"])
-        bar2.pack(fill="x", padx=14, pady=(0, 6))
-        ttk.Button(bar2, text=tr("清空断点"), width=theme.button_width(bar2, tr("清空断点"), 9),
-                   command=self._on_clear_ck).pack(side="right")
-        ttk.Button(bar2, text=tr("撤销上一批"), width=theme.button_width(bar2, tr("撤销上一批"), 10),
-                   command=self._on_undo).pack(side="right", padx=(0, 6))
-        self.btn_ai = ttk.Button(bar2, text=tr("AI 自动复核"),
-                                 width=theme.button_width(bar2, tr("AI 自动复核"), 11),
-                                 command=self._on_ai)
-        self.btn_ai.pack(side="right", padx=(0, 6))
-        ttk.Button(bar2, text=tr("采纳"), width=theme.button_width(bar2, tr("采纳"), 8),
-                   command=self._on_apply).pack(side="right", padx=(0, 6))
+        grid = tk.Frame(bar, bg=C["canvas"])
+        grid.pack(side="left", anchor="n")
+        specs = (
+            ("生成分片", self._on_export, 10),
+            ("回收并采纳", self._on_collect, 11),
+            ("AI 自动复核", self._on_ai, 11),
+            ("清空断点", self._on_clear_ck, 9),
+            ("看差异", self._on_diff, 9),
+            ("撤销上一批", self._on_undo, 10),
+        )
+        width = max(theme.button_width(grid, tr(t), base) for t, _c, base in specs)
+        for i, (text, command, _base) in enumerate(specs):
+            btn = ttk.Button(grid, text=tr(text), width=width, command=command)
+            btn.grid(row=i // 3, column=i % 3, sticky="w",
+                     padx=(0, 8), pady=(0, 6))
+            if text == "AI 自动复核":
+                self.btn_ai = btn      # 跑自动复核时要临时禁用它
 
         # 状态条单独占一行，全宽显示 —— 三档 + 抽样 + 待办都要看得见
         self.lbl_review = tk.Label(self, text="", bg=C["canvas"], fg=C["text3"],
